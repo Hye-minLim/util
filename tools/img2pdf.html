@@ -6,6 +6,8 @@
 <title>이미지 → PDF 변환 | UTIL</title>
 <link rel="stylesheet" href="../style.css">
 <script src="../lib/jspdf.umd.min.js"></script>
+<script src="../lib/pdf-lib.min.js"></script>
+<script src="../lib/tesseract/tesseract.min.js"></script>
 </head>
 <body>
 <header><a href="../">← UTIL</a><h1>이미지 → PDF 변환</h1></header>
@@ -30,6 +32,8 @@
     </label>
     <label>여백(mm) <input type="number" id="margin" value="10" min="0" max="50"></label>
     <label>파일명 <input type="text" id="name" value="images"></label>
+    <label title="글자를 인식해 검색·복사가 되는 PDF로 만듭니다. 한 장에 수 초 걸립니다.">
+      <input type="checkbox" id="ocr"> OCR 적용 (한국어+영어, 검색 가능한 PDF)</label>
   </div>
 
   <button id="go" disabled>PDF로 만들기</button>
@@ -79,11 +83,22 @@ $('go').onclick = async () => {
   const { jsPDF } = window.jspdf;
   const mode = $('page').value, m = Math.max(0, +$('margin').value || 0);
   const PX2MM = 25.4 / 96;
-  let pdf;
+  const useOcr = $('ocr').checked;
+  const ocrPages = [];          // { bytes, x, y, w, h } (mm, 위쪽 기준)
+  let pdf, worker;
   $('go').disabled = true;
   try {
+    if (useOcr) {
+      $('status').textContent = 'OCR 엔진 준비 중… (처음 한 번은 오래 걸립니다)';
+      const abs = p => new URL(p, location.href).href;
+      worker = await Tesseract.createWorker(['kor', 'eng'], 1, {
+        workerPath: abs('../lib/tesseract/worker.min.js'),
+        corePath: abs('../lib/tesseract/core'),
+        langPath: abs('../lib/tesseract/lang'),
+      });
+    }
     for (let i = 0; i < items.length; i++) {
-      $('status').textContent = `변환 중… ${i + 1}/${items.length}`;
+      $('status').textContent = `${useOcr ? 'OCR·' : ''}변환 중… ${i + 1}/${items.length}`;
       const im = await toJpeg(items[i].url);
       let fmt, orient;
       if (mode === 'fit') { fmt = [im.w * PX2MM + 2 * m, im.h * PX2MM + 2 * m]; orient = fmt[0] > fmt[1] ? 'l' : 'p'; }
@@ -93,12 +108,38 @@ $('go').onclick = async () => {
       const pw = pdf.internal.pageSize.getWidth(), ph = pdf.internal.pageSize.getHeight();
       const r = Math.min((pw - 2 * m) / im.w, (ph - 2 * m) / im.h);
       const w = im.w * r, h = im.h * r;
-      pdf.addImage(im.data, 'JPEG', (pw - w) / 2, (ph - h) / 2, w, h);
+      const x = (pw - w) / 2, y = (ph - h) / 2;
+      pdf.addImage(im.data, 'JPEG', x, y, w, h);
+      if (worker) {
+        // 글자만 들어 있는(보이지 않는) PDF 한 쪽을 받아 두었다가 이미지 위에 겹침
+        const { data } = await worker.recognize(im.data, { pdfTextOnly: true }, { pdf: true, text: false });
+        ocrPages.push({ bytes: new Uint8Array(data.pdf), x, y, w, h, ph });
+      }
     }
-    pdf.save(($('name').value.trim() || 'images') + '.pdf');
-    $('status').textContent = `완료 (${items.length}쪽)`;
+    const fname = ($('name').value.trim() || 'images') + '.pdf';
+    if (!worker) {
+      pdf.save(fname);
+    } else {
+      $('status').textContent = '글자층 합치는 중…';
+      const MM2PT = 72 / 25.4;
+      const doc = await PDFLib.PDFDocument.load(pdf.output('arraybuffer'));
+      for (let i = 0; i < ocrPages.length; i++) {
+        const o = ocrPages[i];
+        const [layer] = await doc.embedPdf(o.bytes);
+        doc.getPage(i).drawPage(layer, {
+          x: o.x * MM2PT, y: (o.ph - o.y - o.h) * MM2PT, width: o.w * MM2PT, height: o.h * MM2PT,
+        });
+      }
+      const blob = new Blob([await doc.save()], { type: 'application/pdf' });
+      const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: fname });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    }
+    $('status').textContent = `완료 (${items.length}쪽${worker ? ', OCR 적용' : ''})`;
   } catch (e) {
     $('status').textContent = '오류: ' + e.message;
+  } finally {
+    if (worker) await worker.terminate();
   }
   $('go').disabled = false;
 };
