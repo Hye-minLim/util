@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>이미지 → PDF 변환 | UTIL</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../lib/jspdf.umd.min.js"></script>
+</head>
+<body>
+<header><a href="../">← UTIL</a><h1>이미지 → PDF 변환</h1></header>
+<main>
+  <p class="note">🔒 이미지는 서버로 전송되지 않고 내 브라우저 안에서만 변환됩니다.</p>
+
+  <label id="drop" class="drop">
+    <input type="file" id="files" accept="image/*" multiple hidden>
+    이미지를 여기로 끌어다 놓거나 <b>클릭해서 선택</b> (JPG, PNG, WEBP 등 · 여러 장 가능)
+  </label>
+
+  <ol id="list"></ol>
+
+  <div class="opts">
+    <label>용지
+      <select id="page">
+        <option value="a4p">A4 세로</option>
+        <option value="a4l">A4 가로</option>
+        <option value="a4a">A4 (사진 방향에 맞춤)</option>
+        <option value="fit">사진 크기 그대로</option>
+      </select>
+    </label>
+    <label>여백(mm) <input type="number" id="margin" value="10" min="0" max="50"></label>
+    <label>파일명 <input type="text" id="name" value="images"></label>
+  </div>
+
+  <button id="go" disabled>PDF로 만들기</button>
+  <span id="status"></span>
+</main>
+
+<script>
+const items = [];               // { file, url }
+const $ = id => document.getElementById(id);
+
+function add(files) {
+  for (const f of files) if (f.type.startsWith('image/')) items.push({ file: f, url: URL.createObjectURL(f) });
+  render();
+}
+
+function render() {
+  $('list').innerHTML = items.map((it, i) => `
+    <li><img src="${it.url}" alt=""><span>${it.file.name}</span>
+      <button onclick="move(${i},-1)" ${i ? '' : 'disabled'}>▲</button>
+      <button onclick="move(${i},1)" ${i < items.length - 1 ? '' : 'disabled'}>▼</button>
+      <button onclick="del(${i})">✕</button></li>`).join('');
+  $('go').disabled = !items.length;
+  $('status').textContent = items.length ? `${items.length}장` : '';
+}
+
+function move(i, d) { [items[i], items[i + d]] = [items[i + d], items[i]]; render(); }
+function del(i) { URL.revokeObjectURL(items[i].url); items.splice(i, 1); render(); }
+
+// 캔버스로 다시 그려서 JPEG로 만듦: 휴대폰 사진 회전(EXIF)과 WEBP 등 형식 문제를 한 번에 해결
+function toJpeg(url) {
+  return new Promise((ok, fail) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);   // 투명 PNG 배경을 흰색으로
+      g.drawImage(img, 0, 0);
+      ok({ data: c.toDataURL('image/jpeg', 0.92), w: c.width, h: c.height });
+    };
+    img.onerror = () => fail(new Error('이미지를 읽을 수 없습니다'));
+    img.src = url;
+  });
+}
+
+$('go').onclick = async () => {
+  const { jsPDF } = window.jspdf;
+  const mode = $('page').value, m = Math.max(0, +$('margin').value || 0);
+  const PX2MM = 25.4 / 96;
+  let pdf;
+  $('go').disabled = true;
+  try {
+    for (let i = 0; i < items.length; i++) {
+      $('status').textContent = `변환 중… ${i + 1}/${items.length}`;
+      const im = await toJpeg(items[i].url);
+      let fmt, orient;
+      if (mode === 'fit') { fmt = [im.w * PX2MM + 2 * m, im.h * PX2MM + 2 * m]; orient = fmt[0] > fmt[1] ? 'l' : 'p'; }
+      else { fmt = 'a4'; orient = mode === 'a4l' ? 'l' : mode === 'a4a' ? (im.w > im.h ? 'l' : 'p') : 'p'; }
+      if (!pdf) pdf = new jsPDF({ orientation: orient, unit: 'mm', format: fmt });
+      else pdf.addPage(fmt, orient);
+      const pw = pdf.internal.pageSize.getWidth(), ph = pdf.internal.pageSize.getHeight();
+      const r = Math.min((pw - 2 * m) / im.w, (ph - 2 * m) / im.h);
+      const w = im.w * r, h = im.h * r;
+      pdf.addImage(im.data, 'JPEG', (pw - w) / 2, (ph - h) / 2, w, h);
+    }
+    pdf.save(($('name').value.trim() || 'images') + '.pdf');
+    $('status').textContent = `완료 (${items.length}쪽)`;
+  } catch (e) {
+    $('status').textContent = '오류: ' + e.message;
+  }
+  $('go').disabled = false;
+};
+
+$('files').onchange = e => { add(e.target.files); e.target.value = ''; };
+const drop = $('drop');
+['dragover', 'dragenter'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('on'); }));
+['dragleave', 'drop'].forEach(t => drop.addEventListener(t, () => drop.classList.remove('on')));
+drop.addEventListener('drop', e => { e.preventDefault(); add(e.dataTransfer.files); });
+</script>
+</body>
+</html>
