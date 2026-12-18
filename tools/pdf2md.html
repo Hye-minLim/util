@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF → Markdown 변환 | UTIL</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../lib/pdfjs/pdf.min.js"></script>
+<script src="../lib/tesseract/tesseract.min.js"></script>
+</head>
+<body>
+<header><a href="../">← UTIL</a><h1>PDF → Markdown 변환</h1></header>
+<main>
+  <p class="note">🔒 PDF는 서버로 전송되지 않고 내 브라우저 안에서만 변환됩니다.</p>
+
+  <label id="drop" class="drop">
+    <input type="file" id="files" accept="application/pdf,.pdf" multiple hidden>
+    PDF를 여기로 끌어다 놓거나 <b>클릭해서 선택</b> (여러 개 가능)
+  </label>
+
+  <div class="opts">
+    <label><input type="checkbox" id="join" checked> 줄 이어붙이기 (문단 복원)</label>
+    <label><input type="checkbox" id="head" checked> 큰 글씨 → 제목(#)</label>
+    <label><input type="checkbox" id="sep"> 페이지 구분선</label>
+    <label title="글자가 거의 없는 페이지(스캔본)는 OCR로 읽습니다. 한 쪽에 수 초 걸립니다.">
+      <input type="checkbox" id="ocr" checked> 스캔 페이지 OCR (한국어+영어)</label>
+  </div>
+
+  <span id="status"></span>
+  <ul id="results" class="results"></ul>
+
+  <div id="viewer" hidden>
+    <div class="bar">
+      <b id="vname"></b>
+      <span><button id="copy">복사</button> <button id="save">.md 다운로드</button></span>
+    </div>
+    <textarea id="out" spellcheck="false"></textarea>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const abs = p => new URL(p, location.href).href;
+pdfjsLib.GlobalWorkerOptions.workerSrc = abs('../lib/pdfjs/pdf.worker.min.js');
+
+const results = [];   // { name, md }
+let current = -1, ocrWorker = null;
+
+const END = /[.!?。:;)\]」』"'”’…]$|[다요음함임됨]$/;          // 문장이 끝난 줄
+const LIST = /^\s*([-•·▪■□○●◦※*]|\d{1,2}[.)]|[①-⑳]|[가-하][.)]|\(\d{1,2}\)|[ⅰ-ⅻⅠ-Ⅻ][.)]?)\s/;
+const PAGE_NO = /^[-–\s]*\d{1,4}\s*(\/\s*\d{1,4})?[-–\s]*$|^-?\s*\d+\s*-$/;
+
+// 한 페이지의 글자 조각들을 줄 단위로 묶음
+function toLines(items) {
+  const parts = items.filter(it => it.str.trim()).map(it => ({
+    s: it.str, x: it.transform[4], y: it.transform[5],
+    size: Math.hypot(it.transform[2], it.transform[3]) || it.height, w: it.width,
+  }));
+  parts.sort((a, b) => b.y - a.y || a.x - b.x);
+  const lines = [];
+  for (const p of parts) {
+    const L = lines[lines.length - 1];
+    if (L && Math.abs(L.y - p.y) < Math.max(L.size, p.size) * 0.5) L.parts.push(p), L.size = Math.max(L.size, p.size);
+    else lines.push({ y: p.y, size: p.size, parts: [p] });
+  }
+  return lines.map(L => {
+    L.parts.sort((a, b) => a.x - b.x);
+    let text = '', end = null;
+    for (const p of L.parts) {
+      if (end !== null && p.x - end > p.size * 0.2 && !/\s$/.test(text) && !/^\s/.test(p.s)) text += ' ';
+      text += p.s; end = p.x + p.w;
+    }
+    return { text: text.replace(/\s+/g, ' ').trim(), y: L.y, size: L.size, left: L.parts[0].x, right: end };
+  }).filter(l => l.text);
+}
+
+function bodySize(pages) {
+  const count = new Map();
+  for (const lines of pages) for (const l of lines) {
+    const k = Math.round(l.size * 2) / 2;
+    count.set(k, (count.get(k) || 0) + l.text.length);
+  }
+  return [...count].sort((a, b) => b[1] - a[1])[0]?.[0] || 10;
+}
+
+function linesToMd(lines, body, opt) {
+  if (!lines.length) return '';
+  const maxRight = Math.max(...lines.map(l => l.right));
+  const minLeft = Math.min(...lines.map(l => l.left));
+  const out = [];   // 문단 단위
+  let prev = null;
+  for (const l of lines) {
+    let t = l.text;
+    const r = l.size / body;
+    let heading = '';
+    if (opt.head && t.length < 80 && !LIST.test(t)) {
+      if (r >= 1.6) heading = '# '; else if (r >= 1.3) heading = '## '; else if (r >= 1.12) heading = '### ';
+    }
+    if (heading) { out.push(heading + t); prev = null; continue; }
+    if (LIST.test(t)) t = t.replace(/^\s*[•·▪■□○●◦*]\s/, '- ');
+    const gap = prev ? prev.y - l.y : 0;
+    const wrapped = prev && opt.join && !LIST.test(t)
+      && gap < prev.size * 1.9                               // 줄 간격이 벌어지지 않았고
+      && prev.right > minLeft + (maxRight - minLeft) * 0.8   // 앞줄이 오른쪽 끝까지 찼고
+      && !END.test(prev.text);                               // 앞줄이 문장 끝이 아니면 → 이어 붙임
+    if (wrapped) {
+      const last = out[out.length - 1];
+      out[out.length - 1] = /-$/.test(last) && /^[a-z]/.test(t) ? last.slice(0, -1) + t : last + ' ' + t;
+    } else {
+      if (prev && gap < prev.size * 1.9 && !opt.join) out[out.length - 1] += '\n' + t;
+      else out.push(t);
+    }
+    prev = l;
+  }
+  return out.join('\n\n');
+}
+
+function rotate(src, deg) {
+  const c = document.createElement('canvas');
+  c.width = src.height; c.height = src.width;
+  const g = c.getContext('2d');
+  g.translate(c.width / 2, c.height / 2); g.rotate(deg * Math.PI / 180);
+  g.drawImage(src, -src.width / 2, -src.height / 2);
+  return c;
+}
+
+async function ocrPage(page) {
+  if (!ocrWorker) {
+    $('status').textContent += ' · OCR 엔진 준비 중…';
+    ocrWorker = await Tesseract.createWorker(['kor', 'eng'], 1, {
+      workerPath: abs('../lib/tesseract/worker.min.js'),
+      corePath: abs('../lib/tesseract/core'),
+      langPath: abs('../lib/tesseract/lang'),
+    });
+  }
+  const vp = page.getViewport({ scale: 2.5 });
+  const c = document.createElement('canvas');
+  c.width = vp.width; c.height = vp.height;
+  await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+  let { data } = await ocrWorker.recognize(c);
+  // 옆으로 누운 스캔이면 인식률이 낮음 → 90°/270° 돌려서 더 잘 읽히는 쪽을 씀
+  for (const deg of [90, 270]) {
+    if (data.confidence >= 60) break;
+    const r = (await ocrWorker.recognize(rotate(c, deg))).data;
+    if (r.confidence > data.confidence) data = r;
+  }
+  // OCR은 줄이 문장인지 줄바꿈인지 알기 어려워 줄은 그대로 두고 문단만 나눔
+  return data.text.split(/\n\s*\n/).map(p => p.split('\n').map(s => s.trim()).filter(Boolean).join('\n')).filter(Boolean).join('\n\n');
+}
+
+async function convert(file) {
+  const opt = { join: $('join').checked, head: $('head').checked, sep: $('sep').checked, ocr: $('ocr').checked };
+  const pdf = await pdfjsLib.getDocument({
+    data: await file.arrayBuffer(), cMapUrl: abs('../lib/pdfjs/cmaps/'), cMapPacked: true,
+  }).promise;
+  const pages = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    $('status').textContent = `${file.name}: ${i}/${pdf.numPages}쪽 읽는 중`;
+    const page = await pdf.getPage(i);
+    const lines = toLines((await page.getTextContent()).items);
+    pages.push({ page, lines });
+  }
+  // 위·아래 끝의 쪽번호, 여러 쪽에 반복되는 머리말·꼬리말 제거
+  const repeat = new Map();
+  for (const { lines } of pages) for (const l of new Set([lines[0]?.text, lines[lines.length - 1]?.text])) if (l) repeat.set(l, (repeat.get(l) || 0) + 1);
+  for (const p of pages) p.lines = p.lines.filter((l, i, a) => {
+    const edge = i === 0 || i === a.length - 1;
+    return !(edge && (PAGE_NO.test(l.text) || (pdf.numPages >= 3 && repeat.get(l.text) >= pdf.numPages * 0.6)));
+  });
+
+  const body = bodySize(pages.map(p => p.lines));
+  const md = [];
+  let ocrCount = 0;
+  for (let i = 0; i < pages.length; i++) {
+    const chars = pages[i].lines.reduce((n, l) => n + l.text.length, 0);
+    let text;
+    if (chars < 20 && opt.ocr) {
+      $('status').textContent = `${file.name}: ${i + 1}쪽 OCR 중 (스캔 페이지)`;
+      text = await ocrPage(pages[i].page); ocrCount++;
+    } else text = linesToMd(pages[i].lines, body, opt);
+    if (opt.sep && i) md.push(`\n---\n<!-- ${i + 1}쪽 -->\n`);
+    if (text) md.push(text);
+  }
+  return { md: md.join('\n\n').replace(/\n{3,}/g, '\n\n').trim() + '\n', pages: pdf.numPages, ocrCount };
+}
+
+function show(i) {
+  current = i;
+  $('viewer').hidden = false;
+  $('vname').textContent = results[i].name;
+  $('out').value = results[i].md;
+  [...$('results').children].forEach((li, k) => li.classList.toggle('sel', k === i));
+}
+
+function download(i) {
+  const r = results[i];
+  const a = Object.assign(document.createElement('a'), {
+    href: URL.createObjectURL(new Blob([r.md], { type: 'text/markdown;charset=utf-8' })),
+    download: r.name,
+  });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+async function add(files) {
+  for (const f of files) {
+    if (!/\.pdf$/i.test(f.name)) continue;
+    try {
+      const r = await convert(f);
+      const i = results.push({ name: f.name.replace(/\.pdf$/i, '') + '.md', md: r.md }) - 1;
+      const warn = r.md.trim().length < 50 ? ' ⚠️ 글자를 거의 못 찾음 (스캔본이면 OCR 체크)' : '';
+      const li = document.createElement('li');
+      li.innerHTML = `<span></span><small>${r.pages}쪽${r.ocrCount ? `, OCR ${r.ocrCount}쪽` : ''}${warn}</small>
+        <button>보기</button><button>다운로드</button>`;
+      li.querySelector('span').textContent = results[i].name;
+      const [b1, b2] = li.querySelectorAll('button');
+      b1.onclick = () => show(i); b2.onclick = () => download(i);
+      $('results').append(li);
+      show(i);
+      $('status').textContent = `완료: ${f.name}`;
+    } catch (e) {
+      $('status').textContent = `오류 (${f.name}): ${e.message}`;
+    }
+  }
+  if (ocrWorker) { await ocrWorker.terminate(); ocrWorker = null; }
+}
+
+$('out').oninput = () => { if (current >= 0) results[current].md = $('out').value; };
+$('copy').onclick = async () => { await navigator.clipboard.writeText($('out').value); $('copy').textContent = '복사됨'; setTimeout(() => $('copy').textContent = '복사', 1500); };
+$('save').onclick = () => current >= 0 && download(current);
+$('files').onchange = e => { add([...e.target.files]); e.target.value = ''; };
+const drop = $('drop');
+['dragover', 'dragenter'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('on'); }));
+['dragleave', 'drop'].forEach(t => drop.addEventListener(t, () => drop.classList.remove('on')));
+drop.addEventListener('drop', e => { e.preventDefault(); add([...e.dataTransfer.files]); });
+</script>
+</body>
+</html>
