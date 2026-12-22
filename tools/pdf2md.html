@@ -25,6 +25,8 @@
     <label><input type="checkbox" id="sep"> 페이지 구분선</label>
     <label title="글자가 거의 없는 페이지(스캔본)는 OCR로 읽습니다. 한 쪽에 수 초 걸립니다.">
       <input type="checkbox" id="ocr" checked> 스캔 페이지 OCR (한국어+영어)</label>
+    <label title="스캔 페이지에서 제목·표·그림·머리말을 구분하고 2단·3단을 단 순서대로 읽습니다. 한 쪽에 3초 정도 더 걸립니다.">
+      <input type="checkbox" id="layout" checked> 레이아웃 분석 (표·그림 분리)</label>
   </div>
 
   <span id="status"></span>
@@ -125,30 +127,118 @@ function rotate(src, deg) {
   return c;
 }
 
-// PaddleOCR 결과 상자들을 줄로 묶고(세로 중심이 가까운 것끼리), 줄 사이가 넓으면 문단을 나눔
-function ocrText(boxes) {
-  const ls = boxes.filter(b => b.conf >= 0.5).sort((a, b) => (a.y0 + a.y1) - (b.y0 + b.y1));
+// OCR 상자들을 줄로 묶음 (세로 중심이 가까운 것끼리, 줄 안은 왼쪽부터)
+function groupRows(boxes) {
   const rows = [];
-  for (const b of ls) {
+  for (const b of [...boxes].sort((a, b) => (a.y0 + a.y1) - (b.y0 + b.y1))) {
     const r = rows[rows.length - 1], cy = (b.y0 + b.y1) / 2;
     if (r && Math.abs(cy - r.cy) < (b.y1 - b.y0) * 0.5) r.items.push(b);
     else rows.push({ cy, items: [b] });
   }
+  for (const r of rows) r.items.sort((a, b) => a.x0 - b.x0);
+  return rows;
+}
+
+// 줄 사이가 넓으면 문단을 나눔
+function ocrText(boxes) {
+  const rows = groupRows(boxes.filter(b => b.conf >= 0.5));
   // 줄 중심 간격이 보통 줄 간격의 1.4배를 넘으면 문단 나눔
   const pitch = rows.slice(1).map((r, i) => r.cy - rows[i].cy).sort((a, b) => a - b);
   const p = pitch.length ? pitch[Math.floor(pitch.length * 0.3)] : 0;   // 문단 간격이 섞여도 보통 줄 간격을 잡도록 아래쪽 값
   let out = '', prev = null;
   for (const r of rows) {
-    const t = r.items.sort((a, b) => a.x0 - b.x0).map(b => b.text).join(' ');
+    const t = r.items.map(b => b.text).join(' ');
     out += prev ? (r.cy - prev.cy > p * 1.4 ? '\n\n' : '\n') + t : t;
     prev = r;
   }
   return out;
 }
 
-async function ocrPage(page) {
+// 표 영역 안의 글자를 행(세로 위치)·열(가로로 겹치지 않는 구간)로 나눠 마크다운 표로
+function tableMd(boxes) {
+  const rows = groupRows(boxes);
+  if (rows.length < 2) return ocrText(boxes);
+  const X0 = Math.min(...boxes.map(b => b.x0)), X1 = Math.max(...boxes.map(b => b.x1));
+  const cols = [];   // 너무 넓은 상자(병합 칸)는 빼고 열 구간을 만듦
+  for (const b of boxes.filter(b => b.x1 - b.x0 < (X1 - X0) * 0.5).sort((a, b) => a.x0 - b.x0)) {
+    const c = cols[cols.length - 1];
+    if (c && b.x0 <= c[1]) c[1] = Math.max(c[1], b.x1); else cols.push([b.x0, b.x1]);
+  }
+  if (cols.length < 2) return ocrText(boxes);
+  const col = b => { let k = 0; while (k < cols.length - 1 && b.x0 >= cols[k + 1][0] - 2) k++; return k; };
+  const esc = t => t.replace(/\|/g, '\\|');
+  const lines = rows.map(r => {
+    const cells = cols.map(() => []);
+    for (const b of r.items) cells[col(b)].push(esc(b.text));
+    return '| ' + cells.map(c => c.join(' ')).join(' | ') + ' |';
+  });
+  lines.splice(1, 0, '|' + cols.map(() => ' --- |').join(''));
+  return lines.join('\n');
+}
+
+// 읽는 순서: 영역들 사이에서 가장 넓은 빈 틈(가로 또는 세로)으로 계속 나눔 (XY-cut)
+// → 단(column) 사이 넓은 틈은 세로로, 섹션 사이 틈은 가로로 잘려 2단·3단도 단 순서대로 읽힘
+function xyCut(items) {
+  if (items.length < 2) return items;
+  let best = null;
+  const W = Math.max(...items.map(r => r.x1)) - Math.min(...items.map(r => r.x0));
+  for (const [a, b] of [['y0', 'y1'], ['x0', 'x1']]) {
+    // 가로 방향은 상자 양옆을 1%씩 좁혀서 잼: 그림 상자와 옆 단 글자가 몇 px 차이로 붙어 있어도 단을 나누도록
+    const m = a === 'x0' ? Math.min(W * 0.01, 15) : 0;
+    const s = [...items].sort((p, q) => p[a] - q[a]);
+    let end = s[0][b] - m;
+    for (let i = 1; i < s.length; i++) {
+      const gap = s[i][a] + m - end;
+      if (gap > 3 && (!best || gap > best.gap)) best = { gap, A: s.slice(0, i), B: s.slice(i) };
+      end = Math.max(end, s[i][b] - m);
+    }
+  }
+  if (!best) return [...items].sort((p, q) => p.y0 - q.y0 || p.x0 - q.x0);
+  return [...xyCut(best.A), ...xyCut(best.B)];
+}
+
+const DROP = new Set(['header', 'footer', 'header_image', 'footer_image', 'number', 'aside_text', 'seal', 'vertical_text', 'formula_number']);
+const BLOCK = new Set(['table', 'image', 'chart']);
+const PROSE = new Set(['text', 'content', 'abstract', 'reference', 'reference_content', 'footnote', 'vision_footnote',
+  'display_formula', 'inline_formula', 'algorithm', 'figure_title']);
+
+// 레이아웃 영역에 OCR 줄을 나눠 담고, 읽는 순서대로 마크다운으로
+function layoutText(boxes, found) {
+  const lines = boxes.filter(b => b.conf >= 0.5);
+  const area = r => (r.x1 - r.x0) * (r.y1 - r.y0);
+  const has = (r, x, y) => x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1;
+  const iou = (a, b) => { const w = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0), h = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0); return w > 0 && h > 0 ? w * h / (area(a) + area(b) - w * h) : 0; };
+  let regs = [];
+  for (const r of [...found].sort((a, b) => b.score - a.score))   // 같은 자리에 겹쳐 나온 영역은 점수 높은 것만
+    if (!regs.some(o => iou(o, r) > 0.7)) regs.push({ ...r, lines: [] });
+  // 표·그림 안에 또 잡힌 작은 영역은 표·그림에 흡수
+  regs = regs.filter(r => !regs.some(o => o !== r && BLOCK.has(o.label) && area(o) > area(r) && has(o, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)));
+  for (const l of lines) {
+    const cx = (l.x0 + l.x1) / 2, cy = (l.y0 + l.y1) / 2;
+    const c = regs.filter(r => has(r, cx, cy));
+    const r = c.find(r => BLOCK.has(r.label)) || c.sort((a, b) => area(a) - area(b))[0];
+    if (r) r.lines.push(l);
+    else regs.push({ label: 'text', x0: l.x0, y0: l.y0, x1: l.x1, y1: l.y1, lines: [l] });   // 어느 영역에도 없는 글자도 버리지 않음
+  }
+  regs = regs.filter(r => !DROP.has(r.label) && (r.lines.length || r.label === 'image' || r.label === 'chart'));
+  const lh = lines.map(l => l.y1 - l.y0).sort((a, b) => a - b)[lines.length >> 1] || 0;
+  let out = '', prev = null;
+  for (const r of xyCut(regs)) {
+    const one = () => groupRows(r.lines).map(row => row.items.map(b => b.text).join(' ')).join(' ');
+    const t = r.label === 'image' ? '[그림]' : r.label === 'chart' ? '[차트]' : r.label === 'table' ? tableMd(r.lines)
+      : r.label === 'doc_title' ? '# ' + one() : r.label === 'paragraph_title' ? '## ' + one() : ocrText(r.lines);
+    if (!t) continue;
+    // 바로 위 본문 영역에 붙어 있으면 같은 문단으로 이어 씀
+    const near = prev && PROSE.has(prev.label) && PROSE.has(r.label) && r.y0 - prev.y1 < lh * 0.8 && r.x0 < prev.x1 && prev.x0 < r.x1;
+    out += out ? (near ? '\n' : '\n\n') + t : t;
+    prev = r;
+  }
+  return out;
+}
+
+async function ocrPage(page, useLayout) {
   const vp = page.getViewport({ scale: 2.5 });
-  const c = document.createElement('canvas');
+  let c = document.createElement('canvas');
   c.width = vp.width; c.height = vp.height;
   await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
   const score = r => r.reduce((s, b) => s + b.conf * b.text.length, 0);
@@ -157,14 +247,14 @@ async function ocrPage(page) {
   // 옆으로 누운 스캔이면 인식률이 낮음 → 90°/270° 돌려서 더 잘 읽히는 쪽을 씀
   for (const deg of [90, 270]) {
     if (avg(best) >= 0.8) break;
-    const r = await PaddleOCR.read(rotate(c, deg));
-    if (score(r) > score(best)) best = r;
+    const rc = rotate(c, deg), r = await PaddleOCR.read(rc);
+    if (score(r) > score(best)) { best = r; c = rc; }
   }
-  return ocrText(best);
+  return useLayout ? layoutText(best, await PaddleOCR.layout(c)) : ocrText(best);
 }
 
 async function convert(file) {
-  const opt = { join: $('join').checked, head: $('head').checked, sep: $('sep').checked, ocr: $('ocr').checked };
+  const opt = { join: $('join').checked, head: $('head').checked, sep: $('sep').checked, ocr: $('ocr').checked, layout: $('layout').checked };
   const pdf = await pdfjsLib.getDocument({
     data: await file.arrayBuffer(), cMapUrl: abs('../lib/pdfjs/cmaps/'), cMapPacked: true,
   }).promise;
@@ -191,12 +281,17 @@ async function convert(file) {
     let text;
     if (chars < 20 && opt.ocr) {
       $('status').textContent = `${file.name}: ${i + 1}쪽 OCR 중 (스캔 페이지)`;
-      if (!ocrCount) { $('status').textContent += ' · 처음엔 인식 모델 18MB를 받습니다'; await PaddleOCR.init(); }
-      text = await ocrPage(pages[i].page); ocrCount++;
+      if (!ocrCount) { $('status').textContent += (opt.layout ? ' · 처음엔 인식·레이아웃 모델 58MB를 받습니다' : ' · 처음엔 인식 모델 18MB를 받습니다'); await PaddleOCR.init(); }
+      text = { ocr: await ocrPage(pages[i].page, opt.layout) }; ocrCount++;
     } else text = linesToMd(pages[i].lines, body, opt);
     if (opt.sep && i) md.push(`\n---\n<!-- ${i + 1}쪽 -->\n`);
     if (text) md.push(text);
   }
+  // 스캔 쪽마다 반복되는 짧은 문단(머리말 장식·권 표시 등)은 뺌
+  const ocrPages = md.filter(t => t.ocr !== undefined), seen = new Map();
+  for (const t of ocrPages) for (const p of new Set(t.ocr.split('\n\n'))) seen.set(p, (seen.get(p) || 0) + 1);
+  const common = p => ocrPages.length >= 3 && !/^\[(그림|차트)\]$/.test(p) && p.length <= 40 && seen.get(p) >= ocrPages.length * 0.5;
+  for (let k = 0; k < md.length; k++) if (md[k].ocr !== undefined) md[k] = md[k].ocr.split('\n\n').filter(p => !common(p)).join('\n\n');
   return { md: md.join('\n\n').replace(/\n{3,}/g, '\n\n').trim() + '\n', pages: pdf.numPages, ocrCount };
 }
 
