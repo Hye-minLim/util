@@ -91,10 +91,12 @@ const median = a => a.length ? [...a].sort((p, q) => p - q)[a.length >> 1] : 0;
 // ---------- 입력 ----------
 async function loadImage(blob) {
   const bmp = await createImageBitmap(blob);
-  const k = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+  const side = Math.max(bmp.width, bmp.height);
+  const k = side < 1000 ? 2 : Math.min(1, MAX_SIDE / side);   // 작은 캡처는 2배로 키워 분석 (작은 글씨 OCR)
   const c = document.createElement('canvas');
   c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
   const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
   g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);   // 투명 PNG는 흰 바탕으로
   g.drawImage(bmp, 0, 0, c.width, c.height);
   return c;
@@ -152,22 +154,25 @@ async function ocrLines(bin, psm) {
     const wh = median(words.map(w => w.bbox.y1 - w.bbox.y0));
     const solid = words.filter(w => w.bbox.y1 - w.bbox.y0 <= wh * 1.5);   // 높이가 튀는 기호(※ 등)는 위치 계산에서 뺌
     let text = '', prev = null;
+    const pieces = [];   // 단어별 조각 (색을 단어마다 따로 재기 위해)
     for (const w of words) {
-      const t = w.text.replace(/^[|│¦]+|[|│¦]+$/g, '');
+      let t = w.text.replace(/^[|│¦]+|[|│¦]+$/g, '');
       if (prev) {
         const gap = w.bbox.x0 - prev.bbox.x1, hgt = w.bbox.y1 - w.bbox.y0;
         // 한글 음절이 띄어 쓴 것처럼 잘려 나오는 경우 붙임
         const tight = HANGUL.test(text.slice(-1)) && HANGUL.test(t[0]) && gap < hgt * 0.3;
-        if (!tight) text += ' ';
+        if (!tight) t = ' ' + t;
       }
       text += t; prev = w;
+      pieces.push({ t, x0: bin.mx(w.bbox.x0), x1: bin.mx(w.bbox.x1) });
     }
     text = text.trim();
     const conf = words.reduce((s, w) => s + w.confidence, 0) / words.length;
     if (!text || !/[\p{L}\p{N}]/u.test(text) || conf < 50 || (text.length <= 2 && conf < 75)) continue;
     const x0 = bin.mx(Math.min(...words.map(w => w.bbox.x0))), x1 = bin.mx(Math.max(...words.map(w => w.bbox.x1)));
     const y0 = bin.my(median(solid.map(w => w.bbox.y0))), y1 = bin.my(median(solid.map(w => w.bbox.y1)));
-    lines.push({ text, x0, y0, x1, y1, h: y1 - y0, conf });
+    if (pieces.length) pieces[0].t = pieces[0].t.trimStart();
+    lines.push({ text, x0, y0, x1, y1, h: y1 - y0, conf, pieces });
   }
   return lines;
 }
@@ -207,15 +212,33 @@ async function findText(canvas, bg, shapes) {
   return lines;
 }
 
+// 글자 색(단어마다), 굵기
 function textColors(img, lines) {
+  const inkColor = (bg, x0, y0, x1, y1) => {
+    const ink = [];
+    for (const p of rectPts(x0 | 0, y0 | 0, x1 | 0, y1 | 0)) { const c = px(img, ...p); const d = dist(c, bg); if (d > 60) ink.push([d, c]); }
+    ink.sort((a, b) => b[0] - a[0]);
+    return { color: medianColor(ink.slice(0, Math.max(1, ink.length * 0.4 | 0)).map(e => e[1])), n: ink.length };
+  };
   for (const l of lines) {
     const bg = modeColor(img, ringPts(l.x0 | 0, l.y0 | 0, Math.ceil(l.x1), Math.ceil(l.y1), 2));
-    const ink = [];
-    for (const p of rectPts(l.x0 | 0, l.y0 | 0, l.x1 | 0, l.y1 | 0)) { const c = px(img, ...p); const d = dist(c, bg); if (d > 60) ink.push([d, c]); }
-    ink.sort((a, b) => b[0] - a[0]);
     l.bg = bg;
-    l.color = medianColor(ink.slice(0, Math.max(1, ink.length * 0.4 | 0)).map(e => e[1])) || [0, 0, 0];
+    const all = inkColor(bg, l.x0, l.y0, l.x1, l.y1);
+    l.color = all.color || [0, 0, 0];
+    l.ink = all.n / Math.max(1, (l.x1 - l.x0) * (l.y1 - l.y0));   // 잉크 비율 (굵은 글씨일수록 큼)
+    // 같은 색이 이어지는 단어끼리 묶어 색 조각(run)으로
+    l.runs = [];
+    for (const p of l.pieces || []) {
+      const c = inkColor(bg, p.x0, l.y0, p.x1, l.y1).color || l.color;
+      const last = l.runs[l.runs.length - 1];
+      if (last && dist(last.color, c) < 70) last.text += p.t;
+      else l.runs.push({ text: p.t, color: c });
+    }
+    if (!l.runs.length) l.runs = [{ text: l.text, color: l.color }];
   }
+  // 그림 안의 다른 줄보다 눈에 띄게 진하면 굵은 글씨로
+  const mid = median(lines.map(l => l.ink));
+  for (const l of lines) l.bold = lines.length >= 3 && l.ink > mid * 1.3;
 }
 
 // 글자를 그 주변 바탕색으로 지운 사본 (도형·선 검출용)
@@ -230,15 +253,37 @@ function eraseText(canvas, lines) {
 }
 
 // ---------- 2. 도형 ----------
-function findShapes(cv, clean, img) {
+function findShapes(cv, clean, img, bg) {
   const W = clean.width, H = clean.height, minA = Math.max(150, W * H * 0.0004);
   const src = cv.imread(clean), gray = new cv.Mat(), edges = new cv.Mat();
   cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
   cv.Canny(gray, edges, 30, 90);
   const k = cv.Mat.ones(3, 3, cv.CV_8U); cv.dilate(edges, edges, k);
-  const cs = new cv.MatVector(), hier = new cv.Mat();
-  cv.findContours(edges, cs, hier, cv.RETR_TREE, cv.CHAIN_APPROX_NONE);
+  // 바탕과 조금만 달라도 영역으로 잡는 마스크 (연한 회색 상자처럼 경계가 약한 도형용)
+  const region = new cv.Mat(H, W, cv.CV_8UC1), rd = region.data, id = img.data;
+  for (let i = 0, j = 0; i < W * H; i++, j += 4) rd[i] = Math.hypot(id[j] - bg[0], id[j + 1] - bg[1], id[j + 2] - bg[2]) > 12 ? 255 : 0;
+  cv.morphologyEx(region, region, cv.MORPH_OPEN, k);
   const found = [];
+  for (const bin of [edges, region]) scanContours(cv, bin, W, H, minA, found);
+  [src, gray, edges, region, k].forEach(m => m.delete());
+
+  // 같은 도형의 안쪽·바깥쪽 윤곽이 겹쳐 나오므로 바깥 것만 남김
+  found.sort((a, b) => b.area - a.area);
+  const keep = [];
+  const iou = (a, b) => {
+    const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+    const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+    return ix * iy / (a.w * a.h + b.w * b.h - ix * iy);
+  };
+  for (const s of found) if (!keep.some(k => iou(k, s) > 0.75)) keep.push(s);
+  for (const s of keep) styleShape(img, s);
+  // 채움색이 주변과 같고 테두리도 없으면 보이지 않는 가짜 도형(글자 덩어리 윤곽 등)
+  return keep.filter(s => s.line || dist(s.fill, s.outside) >= 10);
+}
+
+function scanContours(cv, bin, W, H, minA, found) {
+  const cs = new cv.MatVector(), hier = new cv.Mat();
+  cv.findContours(bin, cs, hier, cv.RETR_TREE, cv.CHAIN_APPROX_NONE);
   for (let i = 0; i < cs.size(); i++) {
     const c = cs.get(i);
     const area = cv.contourArea(c), r = cv.boundingRect(c);
@@ -267,19 +312,7 @@ function findShapes(cv, clean, img) {
     c.delete();
     if (type) found.push({ type, x: box.x, y: box.y, w: box.width, h: box.height, radius, pts, area });
   }
-  [src, gray, edges, k, cs, hier].forEach(m => m.delete());
-
-  // 같은 도형의 안쪽·바깥쪽 윤곽이 겹쳐 나오므로 바깥 것만 남김
-  found.sort((a, b) => b.area - a.area);
-  const keep = [];
-  const iou = (a, b) => {
-    const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
-    const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
-    return ix * iy / (a.w * a.h + b.w * b.h - ix * iy);
-  };
-  for (const s of found) if (!keep.some(k => iou(k, s) > 0.75)) keep.push(s);
-  for (const s of keep) styleShape(img, s);
-  return keep;
+  cs.delete(); hier.delete();
 }
 
 // 윤곽 점들이 가로·세로 네 변 위에 대부분 놓이면 그 사각형을 돌려줌 (삐져나온 화살표 부분은 무시)
@@ -308,24 +341,28 @@ function styleShape(img, s) {
   // 바깥에서 중심 쪽으로 훑어 가장자리 위치와 테두리 띠 두께를 찾음
   const probes = [];
   const fr = [0.5]; if (s.type === 'rect') fr.push(0.3, 0.7);
+  // 윤곽 상자 근처(바깥 5px ~ 안쪽 12px)에서만 찾음. 더 들어가면 안쪽 글자를 가장자리로 착각함
+  const lim = (len) => Math.min(len / 2, 17);
   for (const f of fr) {
     const py = s.y + s.h * f, pxx = s.x + s.w * f;
-    probes.push({ side: 'l', x: s.x - 5, y: py, dx: 1, dy: 0, n: s.w / 2 + 5 });
-    probes.push({ side: 'r', x: s.x + s.w + 5, y: py, dx: -1, dy: 0, n: s.w / 2 + 5 });
-    probes.push({ side: 't', x: pxx, y: s.y - 5, dx: 0, dy: 1, n: s.h / 2 + 5 });
-    probes.push({ side: 'b', x: pxx, y: s.y + s.h + 5, dx: 0, dy: -1, n: s.h / 2 + 5 });
+    probes.push({ side: 'l', x: s.x - 5, y: py, dx: 1, dy: 0, n: lim(s.w) });
+    probes.push({ side: 'r', x: s.x + s.w + 5, y: py, dx: -1, dy: 0, n: lim(s.w) });
+    probes.push({ side: 't', x: pxx, y: s.y - 5, dx: 0, dy: 1, n: lim(s.h) });
+    probes.push({ side: 'b', x: pxx, y: s.y + s.h + 5, dx: 0, dy: -1, n: lim(s.h) });
   }
+  // 연한 회색 상자처럼 바깥과 채움색 차이가 작으면 기준도 낮춤
+  const thr = Math.max(8, Math.min(40, dist(s.outside, s.fill) * 0.5));
   const edge = { l: [], r: [], t: [], b: [] }, bands = [], bandCols = [];
   for (const p of probes) {
     let i = 0;
-    for (; i < p.n; i++) if (dist(px(img, p.x + p.dx * i, p.y + p.dy * i), s.outside) > 40) break;
+    for (; i < p.n; i++) if (dist(px(img, p.x + p.dx * i, p.y + p.dy * i), s.outside) > thr) break;
     if (i >= p.n) continue;
     const ex = p.x + p.dx * i, ey = p.y + p.dy * i;
     edge[p.side].push(p.dx ? ex : ey);
     let b = 0;
-    for (; b < 25 && i + b < p.n; b++) {
+    for (; b < 25; b++) {
       const c = px(img, ex + p.dx * b, ey + p.dy * b);
-      if (dist(c, s.fill) < 40) break;
+      if (dist(c, s.fill) < Math.max(thr, 20)) break;
       bandCols.push(c);
     }
     bands.push(b);
@@ -383,7 +420,7 @@ function findStrokes(cv, clean, shapes, bg, wantPics) {
   }
   const mask = new cv.Mat(H, W, cv.CV_8UC1); mask.data.set(res);
   const zone = new cv.Mat(H, W, cv.CV_8UC1); zone.data.set(edgeZone);
-  const k5 = cv.Mat.ones(7, 7, cv.CV_8U); cv.dilate(zone, zone, k5);
+  const k5 = cv.Mat.ones(5, 5, cv.CV_8U); cv.dilate(zone, zone, k5);
   cv.subtract(mask, zone, mask); res.set(mask.data);
   zone.delete(); k5.delete();
   const grown = new cv.Mat(), k = cv.Mat.ones(5, 5, cv.CV_8U);
@@ -420,7 +457,10 @@ function findStrokes(cv, clean, shapes, bg, wantPics) {
         }
         lines.push({ x1: sg.x1 + x, y1: sg.y1 + y, x2: sg.x2 + x, y2: sg.y2 + y, w: sg.w, a1: sg.a1, a2: sg.a2, color: medianColor(cols) || [0, 0, 0] });
       }
-    } else if (wantPics) {
+    } else if (wantPics && !(ink / Math.max(w, h) < 3 && shapes.some(s =>
+      contains({ x: s.x - 6, y: s.y - 6, w: s.w + 12, h: s.h + 12 }, { x, y, w, h }) &&
+      !contains({ x: s.x + 8, y: s.y + 8, w: s.w - 16, h: s.h - 16 }, { x, y, w, h })))) {
+      // ↑ 도형 테두리를 따라 생긴 얇은 조각(경계 오차)은 버림
       const c = document.createElement('canvas'); c.width = w + 4; c.height = h + 4;
       c.getContext('2d').drawImage(clean, x - 2, y - 2, w + 4, h + 4, 0, 0, w + 4, h + 4);
       pics.push({ x: x - 2, y: y - 2, w: w + 4, h: h + 4, canvas: c });
@@ -493,7 +533,7 @@ function strokeSegments(cv, sub, ink) {
       if (a >= 16 || b >= 16) continue;   // 다른 선과 만나는 곳
       best = Math.max(best, Math.min(a, b));
     }
-    if (best >= m.w / 2 + 2.5) {
+    if (best >= Math.max(3, m.w / 2 + 1.5)) {
       if (end) { m.x2 = ex + ux * tip; m.y2 = ey + uy * tip; } else { m.x1 = ex + ux * tip; m.y1 = ey + uy * tip; }
       return { half: best, len: best * 2 };
     }
@@ -522,7 +562,9 @@ function strokeSegments(cv, sub, ink) {
   const both = new cv.Mat(); cv.bitwise_and(cover, sub, both);
   const covered = cv.countNonZero(both) / ink;
   cover.delete(); both.delete();
-  return covered >= 0.85 ? keep : null;
+  // 굵기에 비해 짧은 조각이 섞여 있으면 선이 아니라 글자 획·아이콘으로 보고 이미지 조각으로 넘김
+  const lineLike = keep.every(m => len(m) >= Math.max(18, 6 * m.w));
+  return covered >= 0.85 && lineLike ? keep : null;
 }
 
 // ---------- 글자 배치: 도형 안 글자는 한 상자로 ----------
@@ -551,10 +593,20 @@ function placeText(lines, shapes) {
     t.y0 = ls[0].y0; t.y1 = ls[ls.length - 1].y1;
     t.pitch = ls.length > 1 ? (ls[ls.length - 1].y0 - ls[0].y0) / (ls.length - 1) : t.em * 1.2;   // 줄 윗선 간격
     t.color = ls[0].color;
+    t.bold = ls.every(l => l.bold);
     t.text = ls.map(l => l.text);
   }
   return out;
 }
+
+// 글자 크기: 높이 기준과, 고른 글꼴로 썼을 때 원본 폭에 맞는 크기 중 작은 쪽 (좁은 글꼴 원본이 옆으로 넘치지 않게)
+const measureCtx = document.createElement('canvas').getContext('2d');
+function lineEm(l, font, bold) {
+  measureCtx.font = `${bold ? 'bold ' : ''}100px "${font}", sans-serif`;
+  const mw = measureCtx.measureText(l.text).width;
+  return Math.min(l.h / 0.9, mw > 0 ? 100 * (l.x1 - l.x0) / mw : Infinity);
+}
+const fitEm = (t, font) => Math.max(...t.lines.map(l => lineEm(l, font, t.bold)));   // 상자 높이용(가장 큰 줄)
 
 // ---------- 미리보기 ----------
 function render(m, g, font) {
@@ -570,12 +622,13 @@ function render(m, g, font) {
     }
   }
   for (const t of m.texts) {
-    g.fillStyle = '#' + hex(t.color); g.font = `${t.em}px "${font}", sans-serif`; g.textBaseline = 'middle';
-    g.textAlign = t.align;
-    t.text.forEach((s, i) => {
-      const y = t.lines[i].y0 + t.lines[i].h / 2;
-      g.fillText(s, t.align === 'center' ? t.x + t.w / 2 : t.x, y);
-    });
+    g.textBaseline = 'middle'; g.textAlign = 'left';
+    for (const l of t.lines) {
+      g.font = `${t.bold ? 'bold ' : ''}${lineEm(l, font, t.bold)}px "${font}", sans-serif`;
+      const total = g.measureText(l.text).width;
+      let x = t.align === 'center' ? t.x + t.w / 2 - total / 2 : t.x;
+      for (const r of l.runs) { g.fillStyle = '#' + hex(r.color); g.fillText(r.text, x, l.y0 + l.h / 2); x += g.measureText(r.text).width; }
+    }
   }
 }
 
@@ -618,10 +671,15 @@ async function savePptx(m) {
   for (const t of m.texts) {
     const hgt = Math.max(t.y1 - t.y0, t.pitch * t.lines.length);
     const cy = (t.y0 + t.y1) / 2;
-    const extra = t.align === 'left' ? (t.w * 0.25 + t.em) : 0;   // 글꼴 폭 차이로 줄이 바뀌지 않게 여유
-    sl.addText(t.text.join('\n'), {
+    const em = fitEm(t, font);
+    const extra = t.align === 'left' ? em : 0;   // 글꼴 차이로 줄이 바뀌지 않게 약간 여유
+    // 줄마다 단어 색 조각(run)으로 넣음
+    const runs = t.lines.flatMap((l, i) => l.runs.map((r, j) => ({
+      text: r.text, options: { color: hex(r.color), fontSize: PT(lineEm(l, font, t.bold)), breakLine: j === l.runs.length - 1 && i < t.lines.length - 1 },
+    })));
+    sl.addText(runs, {
       x: X(t.x), y: Y(cy - hgt / 2), w: D(t.w + extra), h: D(hgt),
-      fontFace: font, fontSize: PT(t.em), color: hex(t.color), align: t.align, valign: 'middle',
+      fontFace: font, fontSize: PT(em), bold: t.bold, color: hex(t.color), align: t.align, valign: 'middle',
       margin: 0, inset: 0, wrap: false, lineSpacing: t.lines.length > 1 ? PT(t.pitch) : undefined,
     });
   }
@@ -644,7 +702,7 @@ async function run(blob, name) {
     const bg = modeColor(img, ringPts(1, 1, W - 2, H - 2, 0));
     $('status').textContent = '도형 찾는 중… (처음엔 분석 엔진 10MB를 받습니다)';
     const [cv] = await loadCv();
-    const shapes = findShapes(cv, canvas, img);
+    const shapes = findShapes(cv, canvas, img, bg);
     let texts = [];
     if ($('ocr').checked) {
       $('status').textContent = '글자 인식 중… (처음엔 엔진 준비로 조금 걸립니다)';
