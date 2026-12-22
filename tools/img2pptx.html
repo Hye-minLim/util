@@ -8,6 +8,7 @@
 <script src="../lib/ort/ort.wasm.min.js"></script>
 <script src="../lib/paddleocr.js"></script>
 <script src="../lib/pptxgen.bundle.js"></script>
+<script src="../lib/vtracer/vtracer.js"></script>
 <style>
   .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
   .pair figure { margin: 0; }
@@ -30,6 +31,8 @@
     <label><input type="checkbox" id="ocr" checked> 글자 인식 (한국어+영어)</label>
     <label title="도형·선으로 바꾸지 못한 아이콘·그림은 그 부분만 잘라 같은 자리에 이미지로 넣습니다">
       <input type="checkbox" id="pics" checked> 못 바꾼 부분은 이미지 조각으로</label>
+    <label title="아이콘·기호 조각을 편집 가능한 도형(곡선)으로 바꿉니다. 사진처럼 복잡한 조각은 이미지로 둡니다.">
+      <input type="checkbox" id="vec" checked> 아이콘 벡터화</label>
     <label><input type="checkbox" id="orig" checked> 원본을 2번째 슬라이드에</label>
     <label>슬라이드 <select id="layout">
       <option value="img">이미지 비율 그대로</option>
@@ -183,24 +186,33 @@ function textColors(img, lines) {
     const ink = [];
     for (const p of rectPts(x0 | 0, y0 | 0, x1 | 0, y1 | 0)) { const c = px(img, ...p); const d = dist(c, bg); if (d > 60) ink.push([d, c]); }
     ink.sort((a, b) => b[0] - a[0]);
-    return { color: medianColor(ink.slice(0, Math.max(1, ink.length * 0.4 | 0)).map(e => e[1])), n: ink.length };
+    return { color: medianColor(ink.slice(0, Math.max(1, ink.length * 0.15 | 0)).map(e => e[1])), n: ink.length };
   };
   for (const l of lines) {
     const bg = modeColor(img, ringPts(l.x0 | 0, l.y0 | 0, Math.ceil(l.x1), Math.ceil(l.y1), 2));
     l.bg = bg;
     const all = inkColor(bg, l.x0, l.y0, l.x1, l.y1);
     l.color = all.color || [0, 0, 0];
-    // 획 두께 ÷ 글자 높이 (굵은 글씨일수록 큼): 가로로 이어진 잉크 구간의 평균 길이로 잼
-    let n = 0, runs = 0;
-    for (let y = l.y0 | 0; y < l.y1; y++) {
-      let on = false;
-      for (let x = l.x0 | 0; x < l.x1; x++) {
-        const v = dist(px(img, x, y), bg) > 60;
-        if (v) { n++; if (!on) runs++; }
-        on = v;
-      }
+    // 획 두께 ÷ 글자 높이 (굵은 글씨일수록 큼): 잉크 픽셀마다 가로·세로로 이어진 길이 중 짧은 쪽 = 그 자리 획 두께, 그 중간값
+    // (긴 가로획 'ㅡ'의 길이가 두께로 잡히지 않게 짧은 쪽을 씀)
+    const X0 = l.x0 | 0, Y0 = l.y0 | 0, w = Math.max(1, Math.ceil(l.x1) - X0), h = Math.max(1, Math.ceil(l.y1) - Y0);
+    const on = new Uint8Array(w * h), hr = new Uint16Array(w * h), vr = new Uint16Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) on[y * w + x] = dist(px(img, X0 + x, Y0 + y), bg) > 60 ? 1 : 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w;) {
+      if (!on[y * w + x]) { x++; continue; }
+      let e = x; while (e < w && on[y * w + e]) e++;
+      for (let k = x; k < e; k++) hr[y * w + k] = e - x;
+      x = e;
     }
-    l.ink = n / Math.max(1, runs) / Math.max(1, l.y1 - l.y0);
+    for (let x = 0; x < w; x++) for (let y = 0; y < h;) {
+      if (!on[y * w + x]) { y++; continue; }
+      let e = y; while (e < h && on[e * w + x]) e++;
+      for (let k = y; k < e; k++) vr[k * w + x] = e - y;
+      y = e;
+    }
+    const sw = [];
+    for (let i = 0; i < on.length; i++) if (on[i]) sw.push(Math.min(hr[i], vr[i]));
+    l.ink = median(sw) / h;
     // 같은 색이 이어지는 단어끼리 묶어 색 조각(run)으로
     l.runs = [];
     for (const p of l.pieces || []) {
@@ -221,9 +233,23 @@ function textColors(img, lines) {
 function eraseText(canvas, lines) {
   const c = document.createElement('canvas'); c.width = canvas.width; c.height = canvas.height;
   const g = c.getContext('2d'); g.drawImage(canvas, 0, 0);
+  // 상자를 통째로 칠하지 않고 '바탕색~글자색 사이' 픽셀(글자와 그 번짐)만 지움 → 글자에 붙은 다른 색 그림은 살아남음
+  // 위·아래는 괄호·꼬리까지 덮게 줄 높이의 30%씩 넓힘 (글자색 픽셀만 지우므로 넓혀도 안전)
+  const nearSeg = (p, a, b) => {   // 점 p와 선분 a-b 사이 거리 (RGB 공간)
+    const d = [0, 1, 2].map(k => b[k] - a[k]), L = d[0] ** 2 + d[1] ** 2 + d[2] ** 2 || 1;
+    const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1] + (p[2] - a[2]) * d[2]) / L));
+    return Math.hypot(p[0] - a[0] - t * d[0], p[1] - a[1] - t * d[1], p[2] - a[2] - t * d[2]);
+  };
   for (const l of lines) {
-    g.fillStyle = '#' + hex(l.bg);
-    g.fillRect(l.x0 - 2, l.y0 - 2, l.x1 - l.x0 + 4, l.y1 - l.y0 + 4);
+    const m = Math.ceil(l.h * 0.3), x = Math.max(0, Math.floor(l.x0) - m), y = Math.max(0, Math.floor(l.y0) - m);
+    const w = Math.min(c.width, Math.ceil(l.x1) + m) - x, h = Math.min(c.height, Math.ceil(l.y1) + m) - y;
+    if (w <= 0 || h <= 0) continue;
+    const im = g.getImageData(x, y, w, h), a = im.data, cols = (l.runs || []).map(r => r.color).concat([l.color]);
+    for (let i = 0; i < a.length; i += 4) {
+      const p = [a[i], a[i + 1], a[i + 2]];
+      if (dist(p, l.bg) > 25 && cols.some(col => nearSeg(p, l.bg, col) < 55)) { a[i] = l.bg[0]; a[i + 1] = l.bg[1]; a[i + 2] = l.bg[2]; }
+    }
+    g.putImageData(im, x, y);
   }
   return c;
 }
@@ -386,7 +412,7 @@ function findStrokes(cv, clean, shapes, bg, wantPics) {
   // 도형으로 설명되는 부분을 그려 원본과 비교 → 남는 잉크
   const ref = document.createElement('canvas'); ref.width = W; ref.height = H;
   const rg = ref.getContext('2d'); drawShapes(rg, shapes, bg);
-  const a = clean.getContext('2d').getImageData(0, 0, W, H).data, b = rg.getImageData(0, 0, W, H).data;
+  const refImg = rg.getImageData(0, 0, W, H), a = clean.getContext('2d').getImageData(0, 0, W, H).data, b = refImg.data;
   const res = new Uint8Array(W * H);
   const edgeZone = new Uint8Array(W * H);   // 도형 경계선 근처 (경계가 1~2px 어긋나 생기는 가짜 잉크 무시용)
   for (let i = 0, j = 0; i < res.length; i++, j += 4) {
@@ -439,7 +465,7 @@ function findStrokes(cv, clean, shapes, bg, wantPics) {
       // ↑ 도형 테두리를 따라 생긴 얇은 조각(경계 오차)은 버림
       const c = document.createElement('canvas'); c.width = w + 4; c.height = h + 4;
       c.getContext('2d').drawImage(clean, x - 2, y - 2, w + 4, h + 4, 0, 0, w + 4, h + 4);
-      pics.push({ x: x - 2, y: y - 2, w: w + 4, h: h + 4, canvas: c });
+      pics.push({ x: x - 2, y: y - 2, w: w + 4, h: h + 4, canvas: c, under: modeColor(refImg, rectPts(x, y, x + w - 1, y + h - 1, 2)) });
     }
     sub.delete();
   }
@@ -575,19 +601,94 @@ function placeText(lines, shapes) {
   return out;
 }
 
-// 글자 크기: 높이 기준과, 고른 글꼴로 썼을 때 원본 폭에 맞는 크기 중 작은 쪽 (좁은 글꼴 원본이 옆으로 넘치지 않게)
-const measureCtx = document.createElement('canvas').getContext('2d');
-function lineEm(l, font, bold) {
-  measureCtx.font = `${bold ? 'bold ' : ''}100px "${font}", sans-serif`;
-  const mw = measureCtx.measureText(l.text).width;
-  return Math.min(l.h / 0.9, mw > 0 ? 100 * (l.x1 - l.x0) / mw : Infinity);
+// 고른 글꼴로 100px로 썼을 때의 실제 잉크 범위 (글자 진행 폭이 아니라 획이 칠해지는 범위)
+const measureCtx = document.createElement('canvas').getContext('2d'), inkCache = new Map();
+function inkOf(text, font, bold) {
+  const k = font + (bold ? '|b|' : '|') + text;
+  if (!inkCache.has(k)) {
+    measureCtx.font = `${bold ? 'bold ' : ''}100px "${font}", sans-serif`;
+    const m = measureCtx.measureText(text);
+    inkCache.set(k, { w: m.actualBoundingBoxLeft + m.actualBoundingBoxRight, h: m.actualBoundingBoxAscent + m.actualBoundingBoxDescent,
+      left: m.actualBoundingBoxLeft, desc: m.actualBoundingBoxDescent });
+  }
+  return inkCache.get(k);
 }
+// 줄마다 글자 크기(em px), 기준선 y, 글자 시작점 x
+// 한글 줄: 높이는 글자별 위·아래 중간값이라 한글 한 글자의 잉크 높이와 비교 (괄호·기호 키에 안 끌려감)
+//          폭 기준이 더 작으면(원본 글꼴이 더 좁음) 그쪽을 써서 옆으로 넘치지 않게
+// 그 밖의 줄: 폭 기준 (대소문자 섞이면 높이가 들쭉날쭉)
+function lineFit(l, font, bold) {
+  const m = inkOf(l.text, font, bold), K = /[가-힣]/.test(l.text), r = inkOf(K ? '가나다라' : 'H', font, bold);
+  const wEm = m.w > 0 ? 100 * (l.x1 - l.x0) / m.w : Infinity, hEm = 100 * l.h / (K ? r.h : m.h || 1);
+  const em = K ? Math.min(hEm, wEm * 1.03) : (isFinite(wEm) ? wEm : hEm);
+  return { em, base: l.y1 - (K ? r.desc : 0) * em / 100, origin: l.x0 + m.left * em / 100 };
+}
+const lineEm = (l, font, bold) => lineFit(l, font, bold).em;
 const fitEm = (t, font) => Math.max(...t.lines.map(l => lineEm(l, font, t.bold)));   // 상자 높이용(가장 큰 줄)
+
+// ---------- 아이콘 벡터화 (VTracer) ----------
+// SVG path d → 절대좌표 조각 [{t:'M'|'L'|'C'|'Z', p:[x,y] 또는 [x1,y1,x2,y2,x,y]}]
+function parsePath(d, tx = 0, ty = 0) {
+  const tok = d.match(/[MmLlHhVvCcSsQqZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:e[-+]?\d+)?/g) || [];
+  const out = [];
+  let i = 0, cmd = 'M', x = 0, y = 0, sx = 0, sy = 0, lc = null;
+  const num = () => parseFloat(tok[i++]);
+  while (i < tok.length) {
+    if (/^[a-z]$/i.test(tok[i])) cmd = tok[i++];
+    const rel = cmd === cmd.toLowerCase(), C = cmd.toUpperCase();
+    const X = v => (rel ? x + v : v), Y = v => (rel ? y + v : v);
+    if (C === 'Z') { out.push({ t: 'Z' }); x = sx; y = sy; lc = null; continue; }
+    if (i >= tok.length || /^[a-z]$/i.test(tok[i])) break;   // 숫자가 모자라면 중단
+    if (C === 'M') { x = X(num()); y = Y(num()); [sx, sy] = [x, y]; out.push({ t: 'M', p: [x, y] }); cmd = rel ? 'l' : 'L'; lc = null; }
+    else if (C === 'L') { const nx = X(num()), ny = Y(num()); x = nx; y = ny; out.push({ t: 'L', p: [x, y] }); lc = null; }
+    else if (C === 'H') { x = X(num()); out.push({ t: 'L', p: [x, y] }); lc = null; }
+    else if (C === 'V') { y = rel ? y + num() : num(); out.push({ t: 'L', p: [x, y] }); lc = null; }
+    else if (C === 'C' || C === 'S') {
+      let x1, y1;
+      if (C === 'C') { x1 = X(num()); y1 = Y(num()); } else [x1, y1] = lc ? [2 * x - lc[0], 2 * y - lc[1]] : [x, y];
+      const x2 = X(num()), y2 = Y(num()), nx = X(num()), ny = Y(num());
+      out.push({ t: 'C', p: [x1, y1, x2, y2, nx, ny] }); lc = [x2, y2]; x = nx; y = ny;
+    } else if (C === 'Q') {   // 2차 곡선 → 3차
+      const qx = X(num()), qy = Y(num()), nx = X(num()), ny = Y(num());
+      out.push({ t: 'C', p: [x + (qx - x) * 2 / 3, y + (qy - y) * 2 / 3, nx + (qx - nx) * 2 / 3, ny + (qy - ny) * 2 / 3, nx, ny] }); x = nx; y = ny; lc = null;
+    } else i++;   // 모르는 명령은 건너뜀
+  }
+  for (const g of out) if (g.p) g.p = g.p.map((v, k) => v + (k % 2 ? ty : tx));
+  return out;
+}
+
+// 조각 그림을 VTracer로 경로화. 밑바탕(under)과 같은 색 경로는 버림. 경로가 너무 많으면(사진 같은 것) null → PNG로 둠
+async function vectorize(canvas, under) {
+  const vt = await loadVTracer();
+  const w = canvas.width, h = canvas.height, d = canvas.getContext('2d').getImageData(0, 0, w, h).data;
+  const svg = vt.vectorize_rgba(new Uint8Array(d.buffer.slice(0)), w, h,
+    { mode: 'spline', hierarchical: 'stacked', colorPrecision: 6, layerDifference: 16, filterSpeckle: 4, cornerThreshold: 60, simplify: 1 });
+  const paths = [];
+  for (const m of svg.matchAll(/<path d="([^"]+)" fill="#([0-9A-Fa-f]{6})"(?: transform="translate\(([-\d.]+),([-\d.]+)\)")?/g)) {
+    const fill = [0, 2, 4].map(k => parseInt(m[2].substr(k, 2), 16));
+    if (dist(fill, under) < 30) continue;
+    paths.push({ fill, segs: parsePath(m[1], +(m[3] || 0), +(m[4] || 0)) });
+  }
+  return paths.length && paths.length <= 40 ? paths : null;
+}
+
+function tracePath(g, segs, ox, oy) {
+  g.beginPath();
+  for (const { t, p } of segs) {
+    if (t === 'M') g.moveTo(p[0] + ox, p[1] + oy);
+    else if (t === 'L') g.lineTo(p[0] + ox, p[1] + oy);
+    else if (t === 'C') g.bezierCurveTo(p[0] + ox, p[1] + oy, p[2] + ox, p[3] + oy, p[4] + ox, p[5] + oy);
+    else g.closePath();
+  }
+}
 
 // ---------- 미리보기 ----------
 function render(m, g, font) {
   drawShapes(g, m.shapes, m.bg);
-  for (const p of m.pics) g.drawImage(p.canvas, p.x, p.y);
+  for (const p of m.pics) {
+    if (!p.vec) { g.drawImage(p.canvas, p.x, p.y); continue; }
+    for (const v of p.vec) { g.fillStyle = '#' + hex(v.fill); tracePath(g, v.segs, p.x, p.y); g.fill(); }
+  }
   for (const l of m.lines) {
     g.strokeStyle = g.fillStyle = '#' + hex(l.color); g.lineWidth = l.w; g.lineCap = 'butt';
     g.beginPath(); g.moveTo(l.x1, l.y1); g.lineTo(l.x2, l.y2); g.stroke();
@@ -598,12 +699,13 @@ function render(m, g, font) {
     }
   }
   for (const t of m.texts) {
-    g.textBaseline = 'middle'; g.textAlign = 'left';
+    g.textBaseline = 'alphabetic'; g.textAlign = 'left';
     for (const l of t.lines) {
-      g.font = `${t.bold ? 'bold ' : ''}${lineEm(l, font, t.bold)}px "${font}", sans-serif`;
+      const f = lineFit(l, font, t.bold);
+      g.font = `${t.bold ? 'bold ' : ''}${f.em}px "${font}", sans-serif`;
       const total = g.measureText(l.text).width;
-      let x = t.align === 'center' ? t.x + t.w / 2 - total / 2 : t.x;
-      for (const r of l.runs) { g.fillStyle = '#' + hex(r.color); g.fillText(r.text, x, l.y0 + l.h / 2); x += g.measureText(r.text).width; }
+      let x = t.align === 'center' ? t.x + t.w / 2 - total / 2 : f.origin;
+      for (const r of l.runs) { g.fillStyle = '#' + hex(r.color); g.fillText(r.text, x, f.base); x += g.measureText(r.text).width; }
     }
   }
 }
@@ -634,7 +736,19 @@ async function savePptx(m) {
     } else if (sh.radius) sl.addShape(pptx.ShapeType.roundRect, { ...o, rectRadius: D(Math.max(0, sh.radius - i)) });
     else sl.addShape(pptx.ShapeType.rect, o);
   }
-  for (const p of m.pics) sl.addImage({ data: p.canvas.toDataURL('image/png'), x: X(p.x), y: Y(p.y), w: D(p.w), h: D(p.h) });
+  for (const p of m.pics) {
+    if (!p.vec) { sl.addImage({ data: p.canvas.toDataURL('image/png'), x: X(p.x), y: Y(p.y), w: D(p.w), h: D(p.h) }); continue; }
+    for (const v of p.vec) {
+      const xs = v.segs.flatMap(g => (g.p || []).filter((_, k) => k % 2 === 0)), ys = v.segs.flatMap(g => (g.p || []).filter((_, k) => k % 2));
+      const x0 = Math.min(...xs), y0 = Math.min(...ys), x1 = Math.max(...xs), y1 = Math.max(...ys);
+      if (!(x1 > x0 && y1 > y0)) continue;
+      const R = (a, k) => D(a - (k % 2 ? y0 : x0));
+      const points = v.segs.map(g => g.t === 'Z' ? { close: true } : g.t === 'C'
+        ? { x: R(g.p[4], 0), y: R(g.p[5], 1), curve: { type: 'cubic', x1: R(g.p[0], 0), y1: R(g.p[1], 1), x2: R(g.p[2], 0), y2: R(g.p[3], 1) } }
+        : { x: R(g.p[0], 0), y: R(g.p[1], 1), moveTo: g.t === 'M' });
+      sl.addShape(pptx.ShapeType.custGeom, { x: X(p.x + x0), y: Y(p.y + y0), w: D(x1 - x0), h: D(y1 - y0), points, fill: { color: hex(v.fill) }, line: { type: 'none' } });
+    }
+  }
   for (const l of m.lines) {
     // PPT 선은 왼쪽(세로선은 위쪽) 끝에서 시작하고, 오른쪽 위로 가면 상하 뒤집기
     let [x1, y1, x2, y2, a1, a2] = [l.x1, l.y1, l.x2, l.y2, l.a1, l.a2];
@@ -645,18 +759,22 @@ async function savePptx(m) {
     });
   }
   for (const t of m.texts) {
-    const hgt = Math.max(t.y1 - t.y0, t.pitch * t.lines.length);
-    const cy = (t.y0 + t.y1) / 2;
-    const em = fitEm(t, font);
+    const fits = t.lines.map(l => lineFit(l, font, t.bold)), n = fits.length;
+    const em = Math.max(...fits.map(f => f.em));
+    // S: 기준선 간격(한 줄이면 1.5em). PowerPoint는 줄 간격을 고정하면 한글 아랫선을 줄 위에서 0.80·S에 둠 (맑은 고딕 실측)
+    const S = n > 1 ? (fits[n - 1].base - fits[0].base) / (n - 1) : em * 1.5;
+    const descK = inkOf('가나다라', font, t.bold).desc * fits[0].em / 100;
+    const top = fits[0].base + descK - 0.8 * S;
     const extra = t.align === 'left' ? em : 0;   // 글꼴 차이로 줄이 바뀌지 않게 약간 여유
+    const x = t.align === 'left' ? fits[0].origin : t.x;
     // 줄마다 단어 색 조각(run)으로 넣음
     const runs = t.lines.flatMap((l, i) => l.runs.map((r, j) => ({
       text: r.text, options: { color: hex(r.color), fontSize: PT(lineEm(l, font, t.bold)), breakLine: j === l.runs.length - 1 && i < t.lines.length - 1 },
     })));
     sl.addText(runs, {
-      x: X(t.x), y: Y(cy - hgt / 2), w: D(t.w + extra), h: D(hgt),
-      fontFace: font, fontSize: PT(em), bold: t.bold, color: hex(t.color), align: t.align, valign: 'middle',
-      margin: 0, inset: 0, wrap: false, lineSpacing: t.lines.length > 1 ? PT(t.pitch) : undefined,
+      x: X(x), y: Y(top), w: D(t.w + extra), h: D(S * n),
+      fontFace: font, fontSize: PT(em), bold: t.bold, color: hex(t.color), align: t.align, valign: 'top',
+      margin: 0, inset: 0, wrap: false, lineSpacing: PT(S),
     });
   }
   if ($('orig').checked) {
@@ -688,12 +806,44 @@ async function run(blob, name) {
     const clean = eraseText(canvas, texts);
     $('status').textContent = '선·화살표 찾는 중…';
     const { lines, pics } = findStrokes(cv, clean, shapes, bg, $('pics').checked);
+    if ($('vec').checked) {
+      $('status').textContent = '아이콘 벡터화 중…';
+      // 꼭짓점 5개 이상 다각형 = 원·아이콘을 각지게 근사한 것. 맞닿은 다각형·선·조각까지 한 무리로 묶어 통째로 벡터화
+      const near = (a, b) => a.x - 3 <= b.x + b.w && b.x - 3 <= a.x + a.w && a.y - 3 <= b.y + b.h && b.y - 3 <= a.y + a.h;
+      const lbox = l => ({ x: Math.min(l.x1, l.x2), y: Math.min(l.y1, l.y2), w: Math.abs(l.x2 - l.x1), h: Math.abs(l.y2 - l.y1) });
+      const small = s => Math.max(s.w, s.h) < Math.min(W, H) * 0.15;   // 글자 담는 큰 도형은 도형으로 둠
+      for (const seed of shapes.filter(s => s.type === 'poly' && s.pts.length >= 5 && small(s))) {
+        if (!shapes.includes(seed)) continue;   // 이미 다른 무리에 들어감
+        const grp = new Set([seed]), box = { x: seed.x, y: seed.y, w: seed.w, h: seed.h };
+        for (let grew = true; grew;) {
+          grew = false;
+          for (const o of [...shapes.filter(s => s.type === 'poly' && small(s)), ...lines, ...pics]) {
+            const ob = o.x1 !== undefined ? lbox(o) : o;
+            if (grp.has(o) || !near(box, ob)) continue;
+            if (o.x1 !== undefined && !contains({ x: box.x - 3, y: box.y - 3, w: box.w + 6, h: box.h + 6 }, ob)) continue;   // 연결선은 안 삼킴
+            grp.add(o); grew = true;
+            const x1 = Math.max(box.x + box.w, ob.x + ob.w), y1 = Math.max(box.y + box.h, ob.y + ob.h);
+            box.x = Math.min(box.x, ob.x); box.y = Math.min(box.y, ob.y); box.w = x1 - box.x; box.h = y1 - box.y;
+          }
+        }
+        const x = Math.max(0, Math.floor(box.x) - 2), y = Math.max(0, Math.floor(box.y) - 2);
+        const w = Math.min(W, Math.ceil(box.x + box.w) + 2) - x, h = Math.min(H, Math.ceil(box.y + box.h) + 2) - y;
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        c.getContext('2d').drawImage(clean, x, y, w, h, 0, 0, w, h);
+        const under = modeColor(clean.getContext('2d').getImageData(0, 0, W, H), ringPts(x, y, x + w - 1, y + h - 1, 2));
+        const vec = await vectorize(c, under);
+        if (!vec) continue;
+        for (const arr of [shapes, lines, pics]) for (let i = arr.length - 1; i >= 0; i--) if (grp.has(arr[i])) arr.splice(i, 1);
+        pics.push({ x, y, w, h, canvas: c, vec });
+      }
+      for (const p of pics) if (!p.vec) p.vec = await vectorize(p.canvas, p.under);
+    }
     model = { W, H, bg, canvas, shapes, lines, pics, texts: placeText(texts, shapes) };
 
     const o = $('cvOrig'); o.width = W; o.height = H; o.getContext('2d').drawImage(canvas, 0, 0);
     const r = $('cvOut'); r.width = W; r.height = H; render(model, r.getContext('2d'), $('font').value);
     const arrows = lines.filter(l => l.a1 || l.a2).length;
-    $('summary').textContent = `도형 ${shapes.length} · 선 ${lines.length}(화살표 ${arrows}) · 글자 ${texts.length}줄 · 이미지 조각 ${pics.length}`;
+    $('summary').textContent = `도형 ${shapes.length} · 선 ${lines.length}(화살표 ${arrows}) · 글자 ${texts.length}줄 · 아이콘(벡터) ${pics.filter(p => p.vec).length} · 이미지 조각 ${pics.filter(p => !p.vec).length}`;
     $('name').value = (name || 'diagram').replace(/\.[^.]+$/, '');
     $('result').hidden = false;
     $('status').textContent = '완료 — 미리보기를 확인하고 다운로드하세요';
