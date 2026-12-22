@@ -1,0 +1,688 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>이미지 → PPT 도식 | UTIL</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../lib/tesseract/tesseract.min.js"></script>
+<script src="../lib/pptxgen.bundle.js"></script>
+<style>
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+  .pair figure { margin: 0; }
+  .pair figcaption { font-size: 13px; opacity: .7; margin-bottom: 4px; }
+  .pair canvas { width: 100%; height: auto; border: 1px solid #3a4a66; background: #fff; }
+  @media (max-width: 800px) { .pair { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header><a href="../">← UTIL</a><h1>이미지 → PPT 도식</h1></header>
+<main>
+  <p class="note">🔒 이미지는 서버로 전송되지 않고 내 브라우저 안에서만 분석됩니다.</p>
+
+  <label id="drop" class="drop">
+    <input type="file" id="file" accept="image/*" hidden>
+    도식 이미지를 끌어다 놓거나 <b>클릭해서 선택</b> · 또는 <b>Ctrl+V</b>로 붙여넣기
+  </label>
+
+  <div class="opts">
+    <label><input type="checkbox" id="ocr" checked> 글자 인식 (한국어+영어)</label>
+    <label title="도형·선으로 바꾸지 못한 아이콘·그림은 그 부분만 잘라 같은 자리에 이미지로 넣습니다">
+      <input type="checkbox" id="pics" checked> 못 바꾼 부분은 이미지 조각으로</label>
+    <label><input type="checkbox" id="orig" checked> 원본을 2번째 슬라이드에</label>
+    <label>슬라이드 <select id="layout">
+      <option value="img">이미지 비율 그대로</option>
+      <option value="169">16:9에 맞춤</option>
+    </select></label>
+    <label>글꼴 <select id="font">
+      <option>맑은 고딕</option><option>나눔고딕</option><option>Pretendard</option><option>Arial</option>
+    </select></label>
+  </div>
+
+  <span id="status"></span>
+  <div id="result" hidden>
+    <div class="bar">
+      <b id="summary"></b>
+      <span><input id="name" size="24"> <button id="save">.pptx 다운로드</button></span>
+    </div>
+    <div class="pair">
+      <figure><figcaption>원본</figcaption><canvas id="cvOrig"></canvas></figure>
+      <figure><figcaption>재현 미리보기 (실제 글꼴은 PPT에서 조금 다를 수 있음)</figcaption><canvas id="cvOut"></canvas></figure>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const abs = p => new URL(p, location.href).href;
+const MAX_SIDE = 2000;
+let model = null, ocrWorker = null, cvPromise = null;
+
+// ---------- 공통: 색 ----------
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+const hex = c => c.map(v => Math.round(v).toString(16).padStart(2, '0')).join('').toUpperCase();
+function px(img, x, y) {
+  x = Math.max(0, Math.min(img.width - 1, x | 0)); y = Math.max(0, Math.min(img.height - 1, y | 0));
+  const i = (y * img.width + x) * 4, d = img.data;
+  return [d[i], d[i + 1], d[i + 2]];
+}
+// 가장 많이 나온 색 (16단계로 묶어 센 뒤 그 묶음의 평균)
+function modeColor(img, pts) {
+  const h = new Map();
+  for (const [x, y] of pts) {
+    const c = px(img, x, y), k = (c[0] >> 4) << 8 | (c[1] >> 4) << 4 | c[2] >> 4;
+    const e = h.get(k) || [0, 0, 0, 0]; e[0] += c[0]; e[1] += c[1]; e[2] += c[2]; e[3]++; h.set(k, e);
+  }
+  let best = null; for (const e of h.values()) if (!best || e[3] > best[3]) best = e;
+  return best ? [best[0] / best[3], best[1] / best[3], best[2] / best[3]] : [255, 255, 255];
+}
+function medianColor(cols) {
+  if (!cols.length) return null;
+  const m = i => cols.map(c => c[i]).sort((a, b) => a - b)[cols.length >> 1];
+  return [m(0), m(1), m(2)];
+}
+function* rectPts(x0, y0, x1, y1, step = 1) { for (let y = y0; y <= y1; y += step) for (let x = x0; x <= x1; x += step) yield [x, y]; }
+function* ringPts(x0, y0, x1, y1, pad) {   // 사각형 바깥 테두리 띠
+  for (let x = x0 - pad; x <= x1 + pad; x++) { yield [x, y0 - pad]; yield [x, y1 + pad]; }
+  for (let y = y0 - pad; y <= y1 + pad; y++) { yield [x0 - pad, y]; yield [x1 + pad, y]; }
+}
+const median = a => a.length ? [...a].sort((p, q) => p - q)[a.length >> 1] : 0;
+
+// ---------- 입력 ----------
+async function loadImage(blob) {
+  const bmp = await createImageBitmap(blob);
+  const k = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);   // 투명 PNG는 흰 바탕으로
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  return c;
+}
+
+function loadCv() {
+  return cvPromise ??= new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = abs('../lib/opencv/opencv.js');
+    // opencv.js는 전역 Module 객체에 함수들을 채움. 모듈이 then을 가진 객체라 await하거나
+    // Promise 결과로 넘기면 무한 반복되므로, Module.Mat이 생길 때까지 기다렸다가 배열로 감싸 넘김
+    const c = window.Module = {};
+    s.onload = async () => {
+      for (let i = 0; !c.Mat && i < 600; i++) await new Promise(r => setTimeout(r, 100));
+      if (!c.Mat) return rej(new Error('OpenCV 초기화 실패'));
+      res([c]);
+    };
+    s.onerror = () => rej(new Error('OpenCV를 불러오지 못했습니다'));
+    document.head.append(s);
+  });
+}
+
+// ---------- 1. 글자 ----------
+const HANGUL = /[가-힣ㄱ-ㅎ]/;
+// 영역을 잘라 기준색(바탕/도형 채움색)과 다른 픽셀만 검게 만든 흑백 그림 → 색 바탕·흰 글씨도 잘 읽힘
+function binarize(src, x, y, w, h, ref, scale, holes = []) {
+  const pad = 20, k = document.createElement('canvas');
+  k.width = Math.round(w * scale) + pad * 2; k.height = Math.round(h * scale) + pad * 2;
+  const g = k.getContext('2d');
+  g.drawImage(src, x, y, w, h, pad, pad, w * scale, h * scale);
+  const d = g.getImageData(0, 0, k.width, k.height), a = d.data;
+  for (let i = 0; i < a.length; i += 4) a[i] = a[i + 1] = a[i + 2] = Math.hypot(a[i] - ref[0], a[i + 1] - ref[1], a[i + 2] - ref[2]) > 70 ? 0 : 255;
+  g.putImageData(d, 0, 0);
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, k.width, pad); g.fillRect(0, k.height - pad, k.width, pad); g.fillRect(0, 0, pad, k.height); g.fillRect(k.width - pad, 0, pad, k.height);
+  for (const r of holes) g.fillRect(pad + (r.x - x) * scale - 2, pad + (r.y - y) * scale - 2, r.w * scale + 4, r.h * scale + 4);
+  return { canvas: k, mx: v => x + (v - pad) / scale, my: v => y + (v - pad) / scale };
+}
+
+async function ocrLines(bin, psm) {
+  if (!ocrWorker) ocrWorker = await Tesseract.createWorker(['kor', 'eng'], 1, {
+    workerPath: abs('../lib/tesseract/worker.min.js'),
+    corePath: abs('../lib/tesseract/core'),
+    langPath: abs('../lib/tesseract/lang'),
+  });
+  await ocrWorker.setParameters({ tessedit_pageseg_mode: psm });
+  const { data } = await ocrWorker.recognize(bin.canvas);
+  const lines = [];
+  for (const L of data.lines || []) {
+    let words = L.words.filter(w => w.confidence >= 35 && w.text.replace(/[|│¦]/g, '').trim());
+    // 끝에 붙은 신뢰도 낮은 조각(아이콘을 글자로 읽은 것 등) 제거
+    while (words.length > 1 && words[words.length - 1].confidence < 60) words.pop();
+    while (words.length > 1 && words[0].confidence < 60) words.shift();
+    if (!words.length) continue;
+    const wh = median(words.map(w => w.bbox.y1 - w.bbox.y0));
+    const solid = words.filter(w => w.bbox.y1 - w.bbox.y0 <= wh * 1.5);   // 높이가 튀는 기호(※ 등)는 위치 계산에서 뺌
+    let text = '', prev = null;
+    for (const w of words) {
+      const t = w.text.replace(/^[|│¦]+|[|│¦]+$/g, '');
+      if (prev) {
+        const gap = w.bbox.x0 - prev.bbox.x1, hgt = w.bbox.y1 - w.bbox.y0;
+        // 한글 음절이 띄어 쓴 것처럼 잘려 나오는 경우 붙임
+        const tight = HANGUL.test(text.slice(-1)) && HANGUL.test(t[0]) && gap < hgt * 0.3;
+        if (!tight) text += ' ';
+      }
+      text += t; prev = w;
+    }
+    text = text.trim();
+    const conf = words.reduce((s, w) => s + w.confidence, 0) / words.length;
+    if (!text || !/[\p{L}\p{N}]/u.test(text) || conf < 50 || (text.length <= 2 && conf < 75)) continue;
+    const x0 = bin.mx(Math.min(...words.map(w => w.bbox.x0))), x1 = bin.mx(Math.max(...words.map(w => w.bbox.x1)));
+    const y0 = bin.my(median(solid.map(w => w.bbox.y0))), y1 = bin.my(median(solid.map(w => w.bbox.y1)));
+    lines.push({ text, x0, y0, x1, y1, h: y1 - y0, conf });
+  }
+  return lines;
+}
+
+const box = l => ({ x: l.x0, y: l.y0, w: l.x1 - l.x0, h: l.y1 - l.y0 });
+const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+const contains = (o, i, m = 0) => i.x >= o.x - m && i.y >= o.y - m && i.x + i.w <= o.x + o.w + m && i.y + i.h <= o.y + o.h + m;
+
+// 1) 그림 전체를 바탕색 기준으로 읽고, 2) 도형마다 안쪽을 그 채움색 기준으로 따로 읽음
+async function findText(canvas, bg, shapes) {
+  const W = canvas.width, H = canvas.height;
+  const lines = await ocrLines(binarize(canvas, 0, 0, W, H, bg, W < 1000 ? 2 : 1), '11');   // 흩어진 글자 모드
+  // 글자 획을 도형으로 잘못 잡은 것 제거
+  for (let i = shapes.length - 1; i >= 0; i--)
+    if (lines.some(l => contains(box(l), shapes[i], l.h * 0.3))) shapes.splice(i, 1);
+  for (const s of [...shapes].sort((a, b) => b.w * b.h - a.w * a.h)) {   // 큰 도형부터
+    const f = s.type === 'rect' ? 0.04 : s.type === 'diamond' ? 0.25 : 0.15;
+    const x = Math.round(s.x + s.w * f + s.bw), y = Math.round(s.y + s.h * f + s.bw);
+    const w = Math.round(s.w * (1 - 2 * f) - 2 * s.bw), h = Math.round(s.h * (1 - 2 * f) - 2 * s.bw);
+    if (w < 12 || h < 10) continue;
+    const area = { x, y, w, h };
+    // 안에 든 다른 도형(글자 크기보다 큰 것)과 이미 읽은 글자는 하얗게 가려서 중복·잡음 방지
+    const holes = shapes.filter(o => o !== s && overlaps(o, area) && o.w * o.h < s.w * s.h && Math.min(o.w, o.h) >= 40)
+      .concat(lines.map(box).filter(b => overlaps(b, area)));
+    const bin = binarize(canvas, x, y, w, h, s.fill, h < 300 ? 2 : 1, holes);
+    let got = await ocrLines(bin, '6');   // 여러 줄 블록
+    const avg = ls => ls.length ? ls.reduce((a, l) => a + l.conf, 0) / ls.length : 0;
+    if (got.length <= 1 || avg(got) < 85) {   // 한 줄짜리는 한 줄 모드가 더 정확한 경우가 많음
+      const one = await ocrLines(bin, '7');
+      if (avg(one) > avg(got)) got = one;
+    }
+    for (const l of got)
+      if (!lines.some(o => overlaps(box(o), box(l)))) lines.push(l);
+  }
+  for (let i = shapes.length - 1; i >= 0; i--)
+    if (lines.some(l => contains(box(l), shapes[i], l.h * 0.3))) shapes.splice(i, 1);
+  return lines;
+}
+
+function textColors(img, lines) {
+  for (const l of lines) {
+    const bg = modeColor(img, ringPts(l.x0 | 0, l.y0 | 0, Math.ceil(l.x1), Math.ceil(l.y1), 2));
+    const ink = [];
+    for (const p of rectPts(l.x0 | 0, l.y0 | 0, l.x1 | 0, l.y1 | 0)) { const c = px(img, ...p); const d = dist(c, bg); if (d > 60) ink.push([d, c]); }
+    ink.sort((a, b) => b[0] - a[0]);
+    l.bg = bg;
+    l.color = medianColor(ink.slice(0, Math.max(1, ink.length * 0.4 | 0)).map(e => e[1])) || [0, 0, 0];
+  }
+}
+
+// 글자를 그 주변 바탕색으로 지운 사본 (도형·선 검출용)
+function eraseText(canvas, lines) {
+  const c = document.createElement('canvas'); c.width = canvas.width; c.height = canvas.height;
+  const g = c.getContext('2d'); g.drawImage(canvas, 0, 0);
+  for (const l of lines) {
+    g.fillStyle = '#' + hex(l.bg);
+    g.fillRect(l.x0 - 2, l.y0 - 2, l.x1 - l.x0 + 4, l.y1 - l.y0 + 4);
+  }
+  return c;
+}
+
+// ---------- 2. 도형 ----------
+function findShapes(cv, clean, img) {
+  const W = clean.width, H = clean.height, minA = Math.max(150, W * H * 0.0004);
+  const src = cv.imread(clean), gray = new cv.Mat(), edges = new cv.Mat();
+  cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+  cv.Canny(gray, edges, 30, 90);
+  const k = cv.Mat.ones(3, 3, cv.CV_8U); cv.dilate(edges, edges, k);
+  const cs = new cv.MatVector(), hier = new cv.Mat();
+  cv.findContours(edges, cs, hier, cv.RETR_TREE, cv.CHAIN_APPROX_NONE);
+  const found = [];
+  for (let i = 0; i < cs.size(); i++) {
+    const c = cs.get(i);
+    const area = cv.contourArea(c), r = cv.boundingRect(c);
+    // 가로·세로 모두 작은 것은 글자 획일 가능성이 커서 도형으로 보지 않음 (남으면 이미지 조각으로 들어감)
+    if (area < minA || r.width < 12 || r.height < 12 || (r.width < 34 && r.height < 34) || (r.width > W * 0.97 && r.height > H * 0.97)) { c.delete(); continue; }
+    const mr = cv.minAreaRect(c);
+    if (Math.min(mr.size.width, mr.size.height) < 12) { c.delete(); continue; }   // 굵은 선
+    const peri = cv.arcLength(c, true), ap = new cv.Mat();
+    cv.approxPolyDP(c, ap, 0.02 * peri, true);
+    const hull = new cv.Mat(); cv.convexHull(c, hull, false, true);
+    const solidity = area / Math.max(1, cv.contourArea(hull)); hull.delete();
+    const extent = area / (r.width * r.height), circ = 4 * Math.PI * area / (peri * peri), n = ap.rows;
+    const pts = []; for (let j = 0; j < n; j++) pts.push([ap.data32S[j * 2], ap.data32S[j * 2 + 1]]);
+    ap.delete();
+    let type = null, radius = 0, box = r;
+    const fit = extent >= 0.93 ? r : fitRect(c.data32S, r);   // 화살표가 닿아 윤곽이 삐져나온 사각형도 잡음
+    if (fit) {
+      type = 'rect'; box = fit;
+      // 모서리가 둥근지: 꼭짓점에서 대각선으로 들어가며 처음 도형 안에 드는 거리
+      let t = 0;
+      while (t < Math.min(box.width, box.height) / 2 && cv.pointPolygonTest(c, new cv.Point(box.x + 1 + t, box.y + 1 + t), false) < 0) t++;
+      if (t >= 2) radius = t / (1 - Math.SQRT1_2);
+    } else if (n === 4 && extent > 0.4 && extent < 0.62 && solidity > 0.9) type = 'diamond';
+    else if (n >= 6 && extent > 0.7 && extent < 0.84 && solidity > 0.95) type = 'ellipse';   // 타원 면적비 ≈ π/4
+    else if (n >= 3 && n <= 10 && solidity > 0.9 && extent > 0.35) type = 'poly';
+    c.delete();
+    if (type) found.push({ type, x: box.x, y: box.y, w: box.width, h: box.height, radius, pts, area });
+  }
+  [src, gray, edges, k, cs, hier].forEach(m => m.delete());
+
+  // 같은 도형의 안쪽·바깥쪽 윤곽이 겹쳐 나오므로 바깥 것만 남김
+  found.sort((a, b) => b.area - a.area);
+  const keep = [];
+  const iou = (a, b) => {
+    const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+    const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+    return ix * iy / (a.w * a.h + b.w * b.h - ix * iy);
+  };
+  for (const s of found) if (!keep.some(k => iou(k, s) > 0.75)) keep.push(s);
+  for (const s of keep) styleShape(img, s);
+  return keep;
+}
+
+// 윤곽 점들이 가로·세로 네 변 위에 대부분 놓이면 그 사각형을 돌려줌 (삐져나온 화살표 부분은 무시)
+function fitRect(d, r) {
+  const cx = r.x + r.width / 2, cy = r.y + r.height / 2, n = d.length / 2;
+  const mode = (arr) => { const h = new Map(); for (const v of arr) h.set(v, (h.get(v) || 0) + 1); let b = null, bc = 0; for (const [v, c] of h) if (c > bc) { b = v; bc = c; } return b; };
+  const xs = [[], []], ys = [[], []];
+  for (let i = 0; i < n; i++) { const x = d[i * 2], y = d[i * 2 + 1]; xs[x < cx ? 0 : 1].push(x); ys[y < cy ? 0 : 1].push(y); }
+  const L = mode(xs[0]), R = mode(xs[1]), T = mode(ys[0]), B = mode(ys[1]);
+  if (L == null || R == null || T == null || B == null || R - L < 26 || B - T < 20) return null;
+  let on = 0;
+  for (let i = 0; i < n; i++) {
+    const x = d[i * 2], y = d[i * 2 + 1];
+    const inY = y >= T - 2 && y <= B + 2, inX = x >= L - 2 && x <= R + 2;
+    if ((inY && (Math.abs(x - L) <= 2 || Math.abs(x - R) <= 2)) || (inX && (Math.abs(y - T) <= 2 || Math.abs(y - B) <= 2))) on++;
+  }
+  return on / n >= 0.7 ? { x: L, y: T, width: R - L + 1, height: B - T + 1 } : null;
+}
+
+// 채움색·테두리 색·굵기를 픽셀에서 잼
+function styleShape(img, s) {
+  const cx = s.x + s.w / 2, cy = s.y + s.h / 2;
+  s.outside = modeColor(img, ringPts(s.x, s.y, s.x + s.w, s.y + s.h, 4));
+  const ix = s.w * 0.3, iy = s.h * 0.3;
+  s.fill = modeColor(img, rectPts(Math.round(s.x + ix), Math.round(s.y + iy), Math.round(s.x + s.w - ix), Math.round(s.y + s.h - iy), 2));
+  // 바깥에서 중심 쪽으로 훑어 가장자리 위치와 테두리 띠 두께를 찾음
+  const probes = [];
+  const fr = [0.5]; if (s.type === 'rect') fr.push(0.3, 0.7);
+  for (const f of fr) {
+    const py = s.y + s.h * f, pxx = s.x + s.w * f;
+    probes.push({ side: 'l', x: s.x - 5, y: py, dx: 1, dy: 0, n: s.w / 2 + 5 });
+    probes.push({ side: 'r', x: s.x + s.w + 5, y: py, dx: -1, dy: 0, n: s.w / 2 + 5 });
+    probes.push({ side: 't', x: pxx, y: s.y - 5, dx: 0, dy: 1, n: s.h / 2 + 5 });
+    probes.push({ side: 'b', x: pxx, y: s.y + s.h + 5, dx: 0, dy: -1, n: s.h / 2 + 5 });
+  }
+  const edge = { l: [], r: [], t: [], b: [] }, bands = [], bandCols = [];
+  for (const p of probes) {
+    let i = 0;
+    for (; i < p.n; i++) if (dist(px(img, p.x + p.dx * i, p.y + p.dy * i), s.outside) > 40) break;
+    if (i >= p.n) continue;
+    const ex = p.x + p.dx * i, ey = p.y + p.dy * i;
+    edge[p.side].push(p.dx ? ex : ey);
+    let b = 0;
+    for (; b < 25 && i + b < p.n; b++) {
+      const c = px(img, ex + p.dx * b, ey + p.dy * b);
+      if (dist(c, s.fill) < 40) break;
+      bandCols.push(c);
+    }
+    bands.push(b);
+  }
+  if (edge.l.length && edge.r.length && edge.t.length && edge.b.length) {
+    const L = median(edge.l), R = median(edge.r) + 1, T = median(edge.t), B = median(edge.b) + 1;
+    if (R - L > 8 && B - T > 8) {
+      if (s.type === 'poly') { const sx = (R - L) / s.w, sy = (B - T) / s.h; s.pts = s.pts.map(([x, y]) => [L + (x - s.x) * sx, T + (y - s.y) * sy]); }
+      s.x = L; s.y = T; s.w = R - L; s.h = B - T;
+    }
+  }
+  let bw = median(bands);
+  s.line = bw > 0 ? medianColor(bandCols) : null;
+  if (s.line && dist(s.line, s.fill) < 40) { s.line = null; bw = 0; }
+  // 바깥색과 채움색의 중간색이면 테두리가 아니라 경계의 번짐(안티에일리어싱)
+  if (s.line && bw <= 2 && dist(s.outside, s.line) + dist(s.line, s.fill) < dist(s.outside, s.fill) * 1.15) { s.line = null; bw = 0; }
+  if (bw > Math.min(s.w, s.h) * 0.3) { s.fill = s.line; s.line = null; bw = 0; }
+  s.bw = bw;
+  s.radius = Math.min(s.radius, Math.min(s.w, s.h) / 2);
+}
+
+// ---------- 3. 선·화살표, 남는 그림 ----------
+function drawShapes(g, shapes, bg, pad = 0) {
+  g.fillStyle = '#' + hex(bg); g.fillRect(0, 0, g.canvas.width, g.canvas.height);
+  for (const s of shapes) {
+    g.beginPath();
+    shapePath(g, s);
+    g.fillStyle = '#' + hex(s.fill); g.fill();
+    if (s.line || pad) {
+      g.strokeStyle = '#' + hex(s.line || s.fill); g.lineWidth = (s.bw || 0) + pad; g.stroke();
+    }
+  }
+}
+function shapePath(g, s) {
+  const i = s.bw / 2, x = s.x + i, y = s.y + i, w = s.w - s.bw, h = s.h - s.bw;
+  if (s.type === 'ellipse') g.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+  else if (s.type === 'diamond') { g.moveTo(x + w / 2, y); g.lineTo(x + w, y + h / 2); g.lineTo(x + w / 2, y + h); g.lineTo(x, y + h / 2); g.closePath(); }
+  else if (s.type === 'poly') { s.pts.forEach(([a, b], k) => k ? g.lineTo(a, b) : g.moveTo(a, b)); g.closePath(); }
+  else if (s.radius) g.roundRect(x, y, w, h, Math.max(0, s.radius - i));
+  else g.rect(x, y, w, h);
+}
+
+function findStrokes(cv, clean, shapes, bg, wantPics) {
+  const W = clean.width, H = clean.height;
+  // 도형으로 설명되는 부분을 그려 원본과 비교 → 남는 잉크
+  const ref = document.createElement('canvas'); ref.width = W; ref.height = H;
+  const rg = ref.getContext('2d'); drawShapes(rg, shapes, bg);
+  const a = clean.getContext('2d').getImageData(0, 0, W, H).data, b = rg.getImageData(0, 0, W, H).data;
+  const res = new Uint8Array(W * H);
+  const edgeZone = new Uint8Array(W * H);   // 도형 경계선 근처 (경계가 1~2px 어긋나 생기는 가짜 잉크 무시용)
+  for (let i = 0, j = 0; i < res.length; i++, j += 4) {
+    if (Math.hypot(a[j] - b[j], a[j + 1] - b[j + 1], a[j + 2] - b[j + 2]) > 60) res[i] = 255;
+    if ((i % W < W - 1 && b[j] !== b[j + 4]) || (i < res.length - W && b[j] !== b[j + W * 4]) ||
+        (b[j + 1] !== b[j + 5]) || (b[j + 2] !== b[j + 6])) edgeZone[i] = 255;
+  }
+  const mask = new cv.Mat(H, W, cv.CV_8UC1); mask.data.set(res);
+  const zone = new cv.Mat(H, W, cv.CV_8UC1); zone.data.set(edgeZone);
+  const k5 = cv.Mat.ones(7, 7, cv.CV_8U); cv.dilate(zone, zone, k5);
+  cv.subtract(mask, zone, mask); res.set(mask.data);
+  zone.delete(); k5.delete();
+  const grown = new cv.Mat(), k = cv.Mat.ones(5, 5, cv.CV_8U);
+  cv.dilate(mask, grown, k);
+  const labels = new cv.Mat(), stats = new cv.Mat(), cents = new cv.Mat();
+  const n = cv.connectedComponentsWithStats(grown, labels, stats, cents, 8, cv.CV_32S);
+  const lines = [], pics = [];
+  const cleanImg = clean.getContext('2d').getImageData(0, 0, W, H);
+  for (let l = 1; l < n; l++) {
+    const x = stats.intAt(l, cv.CC_STAT_LEFT), y = stats.intAt(l, cv.CC_STAT_TOP);
+    const w = stats.intAt(l, cv.CC_STAT_WIDTH), h = stats.intAt(l, cv.CC_STAT_HEIGHT);
+    if (Math.max(w, h) < 10) continue;
+    // 이 덩어리에 속한 실제 잉크만 뽑음
+    const sub = cv.Mat.zeros(h, w, cv.CV_8UC1), sd = sub.data; let ink = 0;   // new Mat은 초기화 안 됨
+    for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+      const gi = (y + yy) * W + x + xx;
+      if (labels.data32S[gi] === l && res[gi]) { sd[yy * w + xx] = 255; ink++; }
+    }
+    if (ink < 25) { sub.delete(); continue; }
+    const segs = strokeSegments(cv, sub, ink);
+    if (segs) {
+      for (const sg of segs) {
+        const cols = [];
+        for (let t = 0.2; t <= 0.8; t += 0.1) {
+          const qx = sg.x1 + (sg.x2 - sg.x1) * t, qy = sg.y1 + (sg.y2 - sg.y1) * t;
+          // 가는 사선은 가장자리가 번져 옅게 나오므로 주변 3×3에서 그 자리 바탕(도형 색 포함)과 가장 다른 색을 씀
+          let best = null, bd = -1;
+          const k0 = ((Math.round(y + qy)) * W + Math.round(x + qx)) * 4, under = [b[k0], b[k0 + 1], b[k0 + 2]];
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const c = px(cleanImg, x + qx + dx, y + qy + dy), dd = dist(c, under);
+            if (dd > bd) { bd = dd; best = c; }
+          }
+          if (bd > 40) cols.push(best);
+        }
+        lines.push({ x1: sg.x1 + x, y1: sg.y1 + y, x2: sg.x2 + x, y2: sg.y2 + y, w: sg.w, a1: sg.a1, a2: sg.a2, color: medianColor(cols) || [0, 0, 0] });
+      }
+    } else if (wantPics) {
+      const c = document.createElement('canvas'); c.width = w + 4; c.height = h + 4;
+      c.getContext('2d').drawImage(clean, x - 2, y - 2, w + 4, h + 4, 0, 0, w + 4, h + 4);
+      pics.push({ x: x - 2, y: y - 2, w: w + 4, h: h + 4, canvas: c });
+    }
+    sub.delete();
+  }
+  [mask, grown, k, labels, stats, cents].forEach(m => m.delete());
+  return { lines, pics };
+}
+
+// 잉크 덩어리를 직선들로 설명할 수 있으면 선분 목록, 아니면 null(그림)
+function strokeSegments(cv, sub, ink) {
+  const w = sub.cols, h = sub.rows, sd = sub.data;
+  const hl = new cv.Mat();
+  cv.HoughLinesP(sub, hl, 1, Math.PI / 180, 12, Math.min(15, Math.max(w, h) * 0.8), 4);
+  let raw = [];
+  for (let i = 0; i < hl.rows; i++) { const d = hl.data32S.slice(i * 4, i * 4 + 4); raw.push({ x1: d[0], y1: d[1], x2: d[2], y2: d[3] }); }
+  hl.delete();
+  if (!raw.length) return null;
+  const at = (x, y) => x >= 0 && y >= 0 && x < w && y < h && sd[(y | 0) * w + (x | 0)];
+  // 선 굵기: 선분 중간에서 수직 방향으로 잉크 폭
+  const thick = s => {
+    const L = Math.hypot(s.x2 - s.x1, s.y2 - s.y1), nx = -(s.y2 - s.y1) / L, ny = (s.x2 - s.x1) / L;
+    const ws = [];
+    for (const t of [0.3, 0.5, 0.7]) {
+      const mx = s.x1 + (s.x2 - s.x1) * t, my = s.y1 + (s.y2 - s.y1) * t;
+      if (!at(mx, my)) continue;
+      let a = 0, b = 0; while (a < 20 && at(mx + nx * (a + 1), my + ny * (a + 1))) a++; while (b < 20 && at(mx - nx * (b + 1), my - ny * (b + 1))) b++;
+      ws.push(a + b + 1);
+    }
+    return ws.length ? median(ws) : 1;
+  };
+  // 가로·세로에 가까우면 똑바로
+  for (const s of raw) {
+    if (Math.abs(s.y2 - s.y1) <= Math.max(2, Math.abs(s.x2 - s.x1) * 0.05)) s.y1 = s.y2 = (s.y1 + s.y2) / 2;
+    else if (Math.abs(s.x2 - s.x1) <= Math.max(2, Math.abs(s.y2 - s.y1) * 0.05)) s.x1 = s.x2 = (s.x1 + s.x2) / 2;
+  }
+  // 같은 직선 위 조각 합치기
+  const len = s => Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+  raw.sort((a, b) => len(b) - len(a));
+  const merged = [];
+  for (const s of raw) {
+    s.w = thick(s);
+    let joined = false;
+    for (const m of merged) {
+      const L = len(m), ux = (m.x2 - m.x1) / L, uy = (m.y2 - m.y1) / L;
+      const off = p => Math.abs(-(p[0] - m.x1) * uy + (p[1] - m.y1) * ux);
+      const ang = Math.abs(ux * (s.x2 - s.x1) + uy * (s.y2 - s.y1)) / len(s);
+      if (ang < 0.995 || off([s.x1, s.y1]) > m.w + 2 || off([s.x2, s.y2]) > m.w + 2) continue;
+      const proj = p => (p[0] - m.x1) * ux + (p[1] - m.y1) * uy;
+      const t1 = proj([s.x1, s.y1]), t2 = proj([s.x2, s.y2]);
+      if (Math.min(t1, t2) > L + 8 || Math.max(t1, t2) < -8) continue;
+      const lo = Math.min(0, t1, t2), hi = Math.max(L, t1, t2), ox = m.x1, oy = m.y1;
+      m.x1 = ox + ux * lo; m.y1 = oy + uy * lo; m.x2 = ox + ux * hi; m.y2 = oy + uy * hi;
+      joined = true; break;
+    }
+    if (!joined) merged.push({ ...s });
+  }
+  // 화살촉: 끝 부근에서 선 굵기보다 양옆으로 넓게 퍼지는지
+  const head = (m, end) => {
+    const L = len(m);
+    const ux = (end ? m.x2 - m.x1 : m.x1 - m.x2) / L, uy = (end ? m.y2 - m.y1 : m.y1 - m.y2) / L, nx = -uy, ny = ux;
+    const ex = end ? m.x2 : m.x1, ey = end ? m.y2 : m.y1;
+    let best = 0, tip = 0;
+    for (let s = -18; s <= 14; s++) {
+      const cx = ex + ux * s, cy = ey + uy * s;
+      if (!at(cx, cy)) continue;
+      tip = Math.max(tip, s);
+      let a = 0, b = 0; while (a < 16 && at(cx + nx * (a + 1), cy + ny * (a + 1))) a++; while (b < 16 && at(cx - nx * (b + 1), cy - ny * (b + 1))) b++;
+      if (a >= 16 || b >= 16) continue;   // 다른 선과 만나는 곳
+      best = Math.max(best, Math.min(a, b));
+    }
+    if (best >= m.w / 2 + 2.5) {
+      if (end) { m.x2 = ex + ux * tip; m.y2 = ey + uy * tip; } else { m.x1 = ex + ux * tip; m.y1 = ey + uy * tip; }
+      return { half: best, len: best * 2 };
+    }
+    return null;
+  };
+  for (const m of merged) { m.h1 = head(m, false); m.h2 = head(m, true); m.a1 = !!m.h1; m.a2 = !!m.h2; }
+  // 화살촉의 빗변처럼 다른 선에 붙어 있는 짧은 조각은 버림
+  merged.sort((a, b) => len(b) - len(a));
+  const keep = [];
+  const near = (p, m) => {
+    const L = len(m), t = Math.max(0, Math.min(1, ((p[0] - m.x1) * (m.x2 - m.x1) + (p[1] - m.y1) * (m.y2 - m.y1)) / (L * L)));
+    const d = Math.hypot(p[0] - (m.x1 + (m.x2 - m.x1) * t), p[1] - (m.y1 + (m.y2 - m.y1) * t));
+    const headR = Math.max(m.h1?.len || 0, m.h2?.len || 0);
+    return d <= m.w + 3 || (headR && (Math.hypot(p[0] - m.x1, p[1] - m.y1) <= headR * 1.6 || Math.hypot(p[0] - m.x2, p[1] - m.y2) <= headR * 1.6));
+  };
+  for (const m of merged) {
+    if (keep.some(k => near([m.x1, m.y1], k) && near([m.x2, m.y2], k))) continue;
+    keep.push(m);
+  }
+  // 이 선들이 잉크를 대부분 덮는지 확인 (아니면 그림으로 처리)
+  const cover = cv.Mat.zeros(h, w, cv.CV_8UC1);
+  for (const m of keep) {
+    cv.line(cover, new cv.Point(Math.round(m.x1), Math.round(m.y1)), new cv.Point(Math.round(m.x2), Math.round(m.y2)), new cv.Scalar(255), Math.round(m.w + 4));
+    for (const [hd, x, y] of [[m.h1, m.x1, m.y1], [m.h2, m.x2, m.y2]]) if (hd) cv.circle(cover, new cv.Point(Math.round(x), Math.round(y)), Math.round(hd.len * 1.5), new cv.Scalar(255), -1);
+  }
+  const both = new cv.Mat(); cv.bitwise_and(cover, sub, both);
+  const covered = cv.countNonZero(both) / ink;
+  cover.delete(); both.delete();
+  return covered >= 0.85 ? keep : null;
+}
+
+// ---------- 글자 배치: 도형 안 글자는 한 상자로 ----------
+function placeText(lines, shapes) {
+  const inside = (l, s) => {
+    const cx = (l.x0 + l.x1) / 2, cy = (l.y0 + l.y1) / 2;
+    return cx > s.x && cx < s.x + s.w && cy > s.y && cy < s.y + s.h;
+  };
+  const groups = new Map(), out = [];
+  for (const l of lines) {
+    const host = shapes.filter(s => inside(l, s)).sort((a, b) => a.w * a.h - b.w * b.h)[0];
+    if (host && host.w * host.h < (l.x1 - l.x0) * (l.y1 - l.y0) * 40) {
+      if (!groups.has(host)) groups.set(host, []);
+      groups.get(host).push(l);
+    } else out.push({ lines: [l], align: 'left', x: l.x0, w: l.x1 - l.x0 });
+  }
+  for (const [s, ls] of groups) {
+    ls.sort((a, b) => a.y0 - b.y0);
+    const centered = ls.every(l => Math.abs((l.x0 + l.x1) / 2 - (s.x + s.w / 2)) < s.w * 0.08);
+    if (centered) out.push({ lines: ls, align: 'center', x: s.x + s.bw, w: s.w - 2 * s.bw });
+    else for (const l of ls) out.push({ lines: [l], align: 'left', x: l.x0, w: l.x1 - l.x0 });
+  }
+  for (const t of out) {
+    const ls = t.lines;
+    t.em = median(ls.map(l => l.h)) / 0.9;
+    t.y0 = ls[0].y0; t.y1 = ls[ls.length - 1].y1;
+    t.pitch = ls.length > 1 ? (ls[ls.length - 1].y0 - ls[0].y0) / (ls.length - 1) : t.em * 1.2;   // 줄 윗선 간격
+    t.color = ls[0].color;
+    t.text = ls.map(l => l.text);
+  }
+  return out;
+}
+
+// ---------- 미리보기 ----------
+function render(m, g, font) {
+  drawShapes(g, m.shapes, m.bg);
+  for (const p of m.pics) g.drawImage(p.canvas, p.x, p.y);
+  for (const l of m.lines) {
+    g.strokeStyle = g.fillStyle = '#' + hex(l.color); g.lineWidth = l.w; g.lineCap = 'butt';
+    g.beginPath(); g.moveTo(l.x1, l.y1); g.lineTo(l.x2, l.y2); g.stroke();
+    for (const [on, tx, ty, fx, fy] of [[l.a1, l.x1, l.y1, l.x2, l.y2], [l.a2, l.x2, l.y2, l.x1, l.y1]]) {
+      if (!on) continue;
+      const L = Math.hypot(tx - fx, ty - fy), ux = (tx - fx) / L, uy = (ty - fy) / L, s = Math.max(6, l.w * 3);
+      g.beginPath(); g.moveTo(tx, ty); g.lineTo(tx - ux * s - uy * s / 2, ty - uy * s + ux * s / 2); g.lineTo(tx - ux * s + uy * s / 2, ty - uy * s - ux * s / 2); g.closePath(); g.fill();
+    }
+  }
+  for (const t of m.texts) {
+    g.fillStyle = '#' + hex(t.color); g.font = `${t.em}px "${font}", sans-serif`; g.textBaseline = 'middle';
+    g.textAlign = t.align;
+    t.text.forEach((s, i) => {
+      const y = t.lines[i].y0 + t.lines[i].h / 2;
+      g.fillText(s, t.align === 'center' ? t.x + t.w / 2 : t.x, y);
+    });
+  }
+}
+
+// ---------- PPTX ----------
+async function savePptx(m) {
+  const pptx = new PptxGenJS();
+  let SW, SH, s, ox = 0, oy = 0;
+  if ($('layout').value === '169') { SW = 13.333; SH = 7.5; s = Math.min(SW / m.W, SH / m.H); ox = (SW - m.W * s) / 2; oy = (SH - m.H * s) / 2; }
+  else { SW = 13.333; s = SW / m.W; SH = m.H * s; }
+  pptx.defineLayout({ name: 'IMG', width: SW, height: SH }); pptx.layout = 'IMG';
+  const X = v => ox + v * s, Y = v => oy + v * s, D = v => v * s, PT = v => Math.max(0.25, v * s * 72);
+  const font = $('font').value;
+  const sl = pptx.addSlide();
+  sl.background = { color: hex(m.bg) };
+  for (const sh of m.shapes) {
+    const i = sh.bw / 2;
+    const o = {
+      x: X(sh.x + i), y: Y(sh.y + i), w: D(sh.w - sh.bw), h: D(sh.h - sh.bw),
+      fill: { color: hex(sh.fill) },
+      line: sh.line ? { color: hex(sh.line), width: PT(sh.bw) } : { type: 'none' },
+    };
+    if (sh.type === 'ellipse') sl.addShape(pptx.ShapeType.ellipse, o);
+    else if (sh.type === 'diamond') sl.addShape(pptx.ShapeType.diamond, o);
+    else if (sh.type === 'poly') {
+      o.points = sh.pts.map(([px_, py_]) => ({ x: D(px_ - sh.x - i), y: D(py_ - sh.y - i) })).concat([{ close: true }]);
+      sl.addShape(pptx.ShapeType.custGeom, o);
+    } else if (sh.radius) sl.addShape(pptx.ShapeType.roundRect, { ...o, rectRadius: D(Math.max(0, sh.radius - i)) });
+    else sl.addShape(pptx.ShapeType.rect, o);
+  }
+  for (const p of m.pics) sl.addImage({ data: p.canvas.toDataURL('image/png'), x: X(p.x), y: Y(p.y), w: D(p.w), h: D(p.h) });
+  for (const l of m.lines) {
+    // PPT 선은 왼쪽(세로선은 위쪽) 끝에서 시작하고, 오른쪽 위로 가면 상하 뒤집기
+    let [x1, y1, x2, y2, a1, a2] = [l.x1, l.y1, l.x2, l.y2, l.a1, l.a2];
+    if (x2 < x1 || (x2 === x1 && y2 < y1)) [x1, y1, x2, y2, a1, a2] = [x2, y2, x1, y1, a2, a1];
+    sl.addShape(pptx.ShapeType.line, {
+      x: X(x1), y: Y(Math.min(y1, y2)), w: D(x2 - x1), h: D(Math.abs(y2 - y1)), flipV: y2 < y1,
+      line: { color: hex(l.color), width: PT(l.w), beginArrowType: a1 ? 'triangle' : undefined, endArrowType: a2 ? 'triangle' : undefined },
+    });
+  }
+  for (const t of m.texts) {
+    const hgt = Math.max(t.y1 - t.y0, t.pitch * t.lines.length);
+    const cy = (t.y0 + t.y1) / 2;
+    const extra = t.align === 'left' ? (t.w * 0.25 + t.em) : 0;   // 글꼴 폭 차이로 줄이 바뀌지 않게 여유
+    sl.addText(t.text.join('\n'), {
+      x: X(t.x), y: Y(cy - hgt / 2), w: D(t.w + extra), h: D(hgt),
+      fontFace: font, fontSize: PT(t.em), color: hex(t.color), align: t.align, valign: 'middle',
+      margin: 0, inset: 0, wrap: false, lineSpacing: t.lines.length > 1 ? PT(t.pitch) : undefined,
+    });
+  }
+  if ($('orig').checked) {
+    const s2 = pptx.addSlide();
+    s2.addImage({ data: m.canvas.toDataURL('image/png'), x: ox, y: oy, w: m.W * s, h: m.H * s });
+    s2.addText('원본', { x: 0.1, y: 0.05, w: 1, h: 0.3, fontSize: 10, color: '888888', fontFace: font });
+  }
+  await pptx.writeFile({ fileName: ($('name').value || 'diagram').replace(/\.pptx$/i, '') + '.pptx' });
+}
+
+// ---------- 전체 흐름 ----------
+async function run(blob, name) {
+  try {
+    $('result').hidden = true;
+    $('status').textContent = '이미지 읽는 중…';
+    const canvas = await loadImage(blob);
+    const W = canvas.width, H = canvas.height;
+    const img = canvas.getContext('2d').getImageData(0, 0, W, H);
+    const bg = modeColor(img, ringPts(1, 1, W - 2, H - 2, 0));
+    $('status').textContent = '도형 찾는 중… (처음엔 분석 엔진 10MB를 받습니다)';
+    const [cv] = await loadCv();
+    const shapes = findShapes(cv, canvas, img);
+    let texts = [];
+    if ($('ocr').checked) {
+      $('status').textContent = '글자 인식 중… (처음엔 엔진 준비로 조금 걸립니다)';
+      texts = await findText(canvas, bg, shapes);
+      textColors(img, texts);
+    }
+    const clean = eraseText(canvas, texts);
+    $('status').textContent = '선·화살표 찾는 중…';
+    const { lines, pics } = findStrokes(cv, clean, shapes, bg, $('pics').checked);
+    model = { W, H, bg, canvas, shapes, lines, pics, texts: placeText(texts, shapes) };
+
+    const o = $('cvOrig'); o.width = W; o.height = H; o.getContext('2d').drawImage(canvas, 0, 0);
+    const r = $('cvOut'); r.width = W; r.height = H; render(model, r.getContext('2d'), $('font').value);
+    const arrows = lines.filter(l => l.a1 || l.a2).length;
+    $('summary').textContent = `도형 ${shapes.length} · 선 ${lines.length}(화살표 ${arrows}) · 글자 ${texts.length}줄 · 이미지 조각 ${pics.length}`;
+    $('name').value = (name || 'diagram').replace(/\.[^.]+$/, '');
+    $('result').hidden = false;
+    $('status').textContent = '완료 — 미리보기를 확인하고 다운로드하세요';
+  } catch (e) {
+    console.error(e);
+    $('status').textContent = '오류: ' + e.message;
+  }
+}
+
+$('save').onclick = () => model && savePptx(model).catch(e => $('status').textContent = '저장 오류: ' + e.message);
+$('font').onchange = () => model && render(model, $('cvOut').getContext('2d'), $('font').value);
+$('file').onchange = e => { const f = e.target.files[0]; if (f) run(f, f.name); e.target.value = ''; };
+const drop = $('drop');
+['dragover', 'dragenter'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('on'); }));
+['dragleave', 'drop'].forEach(t => drop.addEventListener(t, () => drop.classList.remove('on')));
+drop.addEventListener('drop', e => { e.preventDefault(); const f = [...e.dataTransfer.files].find(f => f.type.startsWith('image/')); if (f) run(f, f.name); });
+document.addEventListener('paste', e => {
+  const it = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith('image/'));
+  if (!it) return;
+  e.preventDefault();
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  run(it.getAsFile(), `붙여넣기_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`);
+});
+</script>
+</body>
+</html>
