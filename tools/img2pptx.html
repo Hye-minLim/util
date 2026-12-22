@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>이미지 → PPT 도식 | UTIL</title>
 <link rel="stylesheet" href="../style.css">
-<script src="../lib/tesseract/tesseract.min.js"></script>
+<script src="../lib/ort/ort.wasm.min.js"></script>
+<script src="../lib/paddleocr.js"></script>
 <script src="../lib/pptxgen.bundle.js"></script>
 <style>
   .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
@@ -56,7 +57,7 @@
 const $ = id => document.getElementById(id);
 const abs = p => new URL(p, location.href).href;
 const MAX_SIDE = 2000;
-let model = null, ocrWorker = null, cvPromise = null;
+let model = null, cvPromise = null;
 
 // ---------- 공통: 색 ----------
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
@@ -119,94 +120,58 @@ function loadCv() {
   });
 }
 
-// ---------- 1. 글자 ----------
-const HANGUL = /[가-힣ㄱ-ㅎ]/;
-// 영역을 잘라 기준색(바탕/도형 채움색)과 다른 픽셀만 검게 만든 흑백 그림 → 색 바탕·흰 글씨도 잘 읽힘
-function binarize(src, x, y, w, h, ref, scale, holes = []) {
-  const pad = 20, k = document.createElement('canvas');
-  k.width = Math.round(w * scale) + pad * 2; k.height = Math.round(h * scale) + pad * 2;
-  const g = k.getContext('2d');
-  g.drawImage(src, x, y, w, h, pad, pad, w * scale, h * scale);
-  const d = g.getImageData(0, 0, k.width, k.height), a = d.data;
-  for (let i = 0; i < a.length; i += 4) a[i] = a[i + 1] = a[i + 2] = Math.hypot(a[i] - ref[0], a[i + 1] - ref[1], a[i + 2] - ref[2]) > 70 ? 0 : 255;
-  g.putImageData(d, 0, 0);
-  g.fillStyle = '#fff';
-  g.fillRect(0, 0, k.width, pad); g.fillRect(0, k.height - pad, k.width, pad); g.fillRect(0, 0, pad, k.height); g.fillRect(k.width - pad, 0, pad, k.height);
-  for (const r of holes) g.fillRect(pad + (r.x - x) * scale - 2, pad + (r.y - y) * scale - 2, r.w * scale + 4, r.h * scale + 4);
-  return { canvas: k, mx: v => x + (v - pad) / scale, my: v => y + (v - pad) / scale };
-}
-
-async function ocrLines(bin, psm) {
-  if (!ocrWorker) ocrWorker = await Tesseract.createWorker(['kor', 'eng'], 1, {
-    workerPath: abs('../lib/tesseract/worker.min.js'),
-    corePath: abs('../lib/tesseract/core'),
-    langPath: abs('../lib/tesseract/lang'),
-  });
-  await ocrWorker.setParameters({ tessedit_pageseg_mode: psm });
-  const { data } = await ocrWorker.recognize(bin.canvas);
-  const lines = [];
-  for (const L of data.lines || []) {
-    let words = L.words.filter(w => w.confidence >= 35 && w.text.replace(/[|│¦]/g, '').trim());
-    // 끝에 붙은 신뢰도 낮은 조각(아이콘을 글자로 읽은 것 등) 제거
-    while (words.length > 1 && words[words.length - 1].confidence < 60) words.pop();
-    while (words.length > 1 && words[0].confidence < 60) words.shift();
-    if (!words.length) continue;
-    const wh = median(words.map(w => w.bbox.y1 - w.bbox.y0));
-    const solid = words.filter(w => w.bbox.y1 - w.bbox.y0 <= wh * 1.5);   // 높이가 튀는 기호(※ 등)는 위치 계산에서 뺌
-    let text = '', prev = null;
-    const pieces = [];   // 단어별 조각 (색을 단어마다 따로 재기 위해)
-    for (const w of words) {
-      let t = w.text.replace(/^[|│¦]+|[|│¦]+$/g, '');
-      if (prev) {
-        const gap = w.bbox.x0 - prev.bbox.x1, hgt = w.bbox.y1 - w.bbox.y0;
-        // 한글 음절이 띄어 쓴 것처럼 잘려 나오는 경우 붙임
-        const tight = HANGUL.test(text.slice(-1)) && HANGUL.test(t[0]) && gap < hgt * 0.3;
-        if (!tight) t = ' ' + t;
-      }
-      text += t; prev = w;
-      pieces.push({ t, x0: bin.mx(w.bbox.x0), x1: bin.mx(w.bbox.x1) });
-    }
-    text = text.trim();
-    const conf = words.reduce((s, w) => s + w.confidence, 0) / words.length;
-    if (!text || !/[\p{L}\p{N}]/u.test(text) || conf < 50 || (text.length <= 2 && conf < 75)) continue;
-    const x0 = bin.mx(Math.min(...words.map(w => w.bbox.x0))), x1 = bin.mx(Math.max(...words.map(w => w.bbox.x1)));
-    const y0 = bin.my(median(solid.map(w => w.bbox.y0))), y1 = bin.my(median(solid.map(w => w.bbox.y1)));
-    if (pieces.length) pieces[0].t = pieces[0].t.trimStart();
-    lines.push({ text, x0, y0, x1, y1, h: y1 - y0, conf, pieces });
-  }
-  return lines;
-}
-
+// ---------- 1. 글자 (PaddleOCR) ----------
 const box = l => ({ x: l.x0, y: l.y0, w: l.x1 - l.x0, h: l.y1 - l.y0 });
 const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 const contains = (o, i, m = 0) => i.x >= o.x - m && i.y >= o.y - m && i.x + i.w <= o.x + o.w + m && i.y + i.h <= o.y + o.h + m;
 
-// 1) 그림 전체를 바탕색 기준으로 읽고, 2) 도형마다 안쪽을 그 채움색 기준으로 따로 읽음
-async function findText(canvas, bg, shapes) {
-  const W = canvas.width, H = canvas.height;
-  const lines = await ocrLines(binarize(canvas, 0, 0, W, H, bg, W < 1000 ? 2 : 1), '11');   // 흩어진 글자 모드
-  // 글자 획을 도형으로 잘못 잡은 것 제거
-  for (let i = shapes.length - 1; i >= 0; i--)
-    if (lines.some(l => contains(box(l), shapes[i], l.h * 0.3))) shapes.splice(i, 1);
-  for (const s of [...shapes].sort((a, b) => b.w * b.h - a.w * a.h)) {   // 큰 도형부터
-    const f = s.type === 'rect' ? 0.04 : s.type === 'diamond' ? 0.25 : 0.15;
-    const x = Math.round(s.x + s.w * f + s.bw), y = Math.round(s.y + s.h * f + s.bw);
-    const w = Math.round(s.w * (1 - 2 * f) - 2 * s.bw), h = Math.round(s.h * (1 - 2 * f) - 2 * s.bw);
-    if (w < 12 || h < 10) continue;
-    const area = { x, y, w, h };
-    // 안에 든 다른 도형(글자 크기보다 큰 것)과 이미 읽은 글자는 하얗게 가려서 중복·잡음 방지
-    const holes = shapes.filter(o => o !== s && overlaps(o, area) && o.w * o.h < s.w * s.h && Math.min(o.w, o.h) >= 40)
-      .concat(lines.map(box).filter(b => overlaps(b, area)));
-    const bin = binarize(canvas, x, y, w, h, s.fill, h < 300 ? 2 : 1, holes);
-    let got = await ocrLines(bin, '6');   // 여러 줄 블록
-    const avg = ls => ls.length ? ls.reduce((a, l) => a + l.conf, 0) / ls.length : 0;
-    if (got.length <= 1 || avg(got) < 85) {   // 한 줄짜리는 한 줄 모드가 더 정확한 경우가 많음
-      const one = await ocrLines(bin, '7');
-      if (avg(one) > avg(got)) got = one;
-    }
-    for (const l of got)
-      if (!lines.some(o => overlaps(box(o), box(l)))) lines.push(l);
+// 검출 상자는 여백이 붙어 있으므로 실제 잉크 범위로 좁힘 (글자 크기 계산용)
+function tighten(img, l) {
+  const bg = modeColor(img, ringPts(l.x0 | 0, l.y0 | 0, Math.ceil(l.x1) - 1, Math.ceil(l.y1) - 1, 0));
+  // 가로는 인식된 첫 글자~마지막 글자 위치(±반 글자)까지만: 옆에 붙은 아이콘·선을 빼기 위해
+  const cx = l.chars.filter(c => c.c !== ' ').map(c => c.x);
+  const half = cx.length > 1 ? (cx[cx.length - 1] - cx[0]) / (cx.length - 1) * 0.6 : (l.y1 - l.y0) * 0.5;
+  const X0 = Math.max(l.x0, cx[0] - half) | 0, X1 = Math.min(img.width, Math.ceil(l.x1), Math.ceil(cx[cx.length - 1] + half)) - 1;
+  const Y0 = l.y0 | 0, Y1 = Math.min(img.height, Math.ceil(l.y1)) - 1;
+  const w = X1 - X0 + 1, h = Y1 - Y0 + 1, ink = new Uint8Array(w * h), rows = new Int32Array(h), cols = new Int32Array(w);
+  for (const [x, y] of rectPts(X0, Y0, X1, Y1))
+    if (dist(px(img, x, y), bg) > 60) { ink[(y - Y0) * w + x - X0] = 1; rows[y - Y0]++; cols[x - X0]++; }
+  // 줄을 가로·세로로 꽉 채우는 행·열은 도형 테두리 선이므로 뺌
+  const okRow = y => rows[y] < w * 0.9, okCol = x => cols[x] > 0 && cols[x] < h * 0.9;
+  const xs = [...cols.keys()].filter(okCol);
+  if (!xs.length) return;
+  // 위·아래는 글자마다 잰 값의 중간값 (※ 같은 큰 기호나 옆 아이콘에 끌려가지 않게)
+  const tops = [], bots = [];
+  for (const c of cx) {
+    let t = -1, b = -1;
+    for (let y = 0; y < h; y++) if (okRow(y))
+      for (let x = Math.max(0, Math.round(c - half * 0.8 - X0)); x <= Math.min(w - 1, Math.round(c + half * 0.8 - X0)); x++)
+        if (ink[y * w + x] && okCol(x)) { if (t < 0) t = y; b = y; break; }
+    if (t >= 0) { tops.push(t); bots.push(b + 1); }
   }
+  if (!tops.length) return;
+  Object.assign(l, { x0: X0 + xs[0], x1: X0 + xs[xs.length - 1] + 1, y0: Y0 + median(tops), y1: Y0 + median(bots) });
+}
+
+async function findText(canvas, img, shapes) {
+  const raw = await PaddleOCR.read(canvas, { limit: 1600, onProgress: (i, n) => $('status').textContent = `글자 인식 중… ${i}/${n}` });
+  const lines = [];
+  for (const l of raw) {
+    if (!/[\p{L}\p{N}]/u.test(l.text) || l.conf < 0.5 || (l.text.length <= 2 && l.conf < 0.75)) continue;
+    tighten(img, l);
+    // 띄어쓰기 단위 조각 (색을 단어마다 따로 재기 위해); 경계는 앞뒤 글자의 중간
+    const pieces = [];
+    for (const c of l.chars) {
+      const last = pieces[pieces.length - 1];
+      if (c.c === ' ') { if (last) { last.x1 = c.x; pieces.push({ t: ' ', x0: c.x }); } }
+      else if (last) last.t += c.c;
+      else pieces.push({ t: c.c, x0: l.x0 });
+    }
+    pieces[pieces.length - 1].x1 = l.x1;
+    pieces[0].t = pieces[0].t.trimStart();
+    lines.push({ text: l.text, x0: l.x0, y0: l.y0, x1: l.x1, y1: l.y1, h: l.y1 - l.y0, conf: l.conf * 100, pieces });
+  }
+  // 글자 획을 도형으로 잘못 잡은 것 제거
   for (let i = shapes.length - 1; i >= 0; i--)
     if (lines.some(l => contains(box(l), shapes[i], l.h * 0.3))) shapes.splice(i, 1);
   return lines;
@@ -225,7 +190,17 @@ function textColors(img, lines) {
     l.bg = bg;
     const all = inkColor(bg, l.x0, l.y0, l.x1, l.y1);
     l.color = all.color || [0, 0, 0];
-    l.ink = all.n / Math.max(1, (l.x1 - l.x0) * (l.y1 - l.y0));   // 잉크 비율 (굵은 글씨일수록 큼)
+    // 획 두께 ÷ 글자 높이 (굵은 글씨일수록 큼): 가로로 이어진 잉크 구간의 평균 길이로 잼
+    let n = 0, runs = 0;
+    for (let y = l.y0 | 0; y < l.y1; y++) {
+      let on = false;
+      for (let x = l.x0 | 0; x < l.x1; x++) {
+        const v = dist(px(img, x, y), bg) > 60;
+        if (v) { n++; if (!on) runs++; }
+        on = v;
+      }
+    }
+    l.ink = n / Math.max(1, runs) / Math.max(1, l.y1 - l.y0);
     // 같은 색이 이어지는 단어끼리 묶어 색 조각(run)으로
     l.runs = [];
     for (const p of l.pieces || []) {
@@ -238,7 +213,8 @@ function textColors(img, lines) {
   }
   // 그림 안의 다른 줄보다 눈에 띄게 진하면 굵은 글씨로
   const mid = median(lines.map(l => l.ink));
-  for (const l of lines) l.bold = lines.length >= 3 && l.ink > mid * 1.3;
+  // 두 글자 이하 짧은 줄은 획 두께 측정이 불안정해 제외
+  for (const l of lines) l.bold = lines.length >= 3 && l.ink > mid * 1.3 && l.text.replace(/\s/g, "").length >= 3;
 }
 
 // 글자를 그 주변 바탕색으로 지운 사본 (도형·선 검출용)
@@ -705,8 +681,8 @@ async function run(blob, name) {
     const shapes = findShapes(cv, canvas, img, bg);
     let texts = [];
     if ($('ocr').checked) {
-      $('status').textContent = '글자 인식 중… (처음엔 엔진 준비로 조금 걸립니다)';
-      texts = await findText(canvas, bg, shapes);
+      $('status').textContent = '글자 인식 중… (처음엔 인식 모델 18MB를 받습니다)';
+      texts = await findText(canvas, img, shapes);
       textColors(img, texts);
     }
     const clean = eraseText(canvas, texts);

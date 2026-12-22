@@ -6,7 +6,8 @@
 <title>PDF → Markdown 변환 | UTIL</title>
 <link rel="stylesheet" href="../style.css">
 <script src="../lib/pdfjs/pdf.min.js"></script>
-<script src="../lib/tesseract/tesseract.min.js"></script>
+<script src="../lib/ort/ort.wasm.min.js"></script>
+<script src="../lib/paddleocr.js"></script>
 </head>
 <body>
 <header><a href="../">← UTIL</a><h1>PDF → Markdown 변환</h1></header>
@@ -44,7 +45,7 @@ const abs = p => new URL(p, location.href).href;
 pdfjsLib.GlobalWorkerOptions.workerSrc = abs('../lib/pdfjs/pdf.worker.min.js');
 
 const results = [];   // { name, md }
-let current = -1, ocrWorker = null;
+let current = -1;
 
 const END = /[.!?。:;)\]」』"'”’…]$|[다요음함임됨]$/;          // 문장이 끝난 줄
 const LIST = /^\s*([-•·▪■□○●◦※*]|\d{1,2}[.)]|[①-⑳]|[가-하][.)]|\(\d{1,2}\)|[ⅰ-ⅻⅠ-Ⅻ][.)]?)\s/;
@@ -124,28 +125,42 @@ function rotate(src, deg) {
   return c;
 }
 
-async function ocrPage(page) {
-  if (!ocrWorker) {
-    $('status').textContent += ' · OCR 엔진 준비 중…';
-    ocrWorker = await Tesseract.createWorker(['kor', 'eng'], 1, {
-      workerPath: abs('../lib/tesseract/worker.min.js'),
-      corePath: abs('../lib/tesseract/core'),
-      langPath: abs('../lib/tesseract/lang'),
-    });
+// PaddleOCR 결과 상자들을 줄로 묶고(세로 중심이 가까운 것끼리), 줄 사이가 넓으면 문단을 나눔
+function ocrText(boxes) {
+  const ls = boxes.filter(b => b.conf >= 0.5).sort((a, b) => (a.y0 + a.y1) - (b.y0 + b.y1));
+  const rows = [];
+  for (const b of ls) {
+    const r = rows[rows.length - 1], cy = (b.y0 + b.y1) / 2;
+    if (r && Math.abs(cy - r.cy) < (b.y1 - b.y0) * 0.5) r.items.push(b);
+    else rows.push({ cy, items: [b] });
   }
+  // 줄 중심 간격이 보통 줄 간격의 1.4배를 넘으면 문단 나눔
+  const pitch = rows.slice(1).map((r, i) => r.cy - rows[i].cy).sort((a, b) => a - b);
+  const p = pitch.length ? pitch[Math.floor(pitch.length * 0.3)] : 0;   // 문단 간격이 섞여도 보통 줄 간격을 잡도록 아래쪽 값
+  let out = '', prev = null;
+  for (const r of rows) {
+    const t = r.items.sort((a, b) => a.x0 - b.x0).map(b => b.text).join(' ');
+    out += prev ? (r.cy - prev.cy > p * 1.4 ? '\n\n' : '\n') + t : t;
+    prev = r;
+  }
+  return out;
+}
+
+async function ocrPage(page) {
   const vp = page.getViewport({ scale: 2.5 });
   const c = document.createElement('canvas');
   c.width = vp.width; c.height = vp.height;
   await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-  let { data } = await ocrWorker.recognize(c);
+  const score = r => r.reduce((s, b) => s + b.conf * b.text.length, 0);
+  const avg = r => score(r) / Math.max(1, r.reduce((s, b) => s + b.text.length, 0));
+  let best = await PaddleOCR.read(c);
   // 옆으로 누운 스캔이면 인식률이 낮음 → 90°/270° 돌려서 더 잘 읽히는 쪽을 씀
   for (const deg of [90, 270]) {
-    if (data.confidence >= 60) break;
-    const r = (await ocrWorker.recognize(rotate(c, deg))).data;
-    if (r.confidence > data.confidence) data = r;
+    if (avg(best) >= 0.8) break;
+    const r = await PaddleOCR.read(rotate(c, deg));
+    if (score(r) > score(best)) best = r;
   }
-  // OCR은 줄이 문장인지 줄바꿈인지 알기 어려워 줄은 그대로 두고 문단만 나눔
-  return data.text.split(/\n\s*\n/).map(p => p.split('\n').map(s => s.trim()).filter(Boolean).join('\n')).filter(Boolean).join('\n\n');
+  return ocrText(best);
 }
 
 async function convert(file) {
@@ -176,6 +191,7 @@ async function convert(file) {
     let text;
     if (chars < 20 && opt.ocr) {
       $('status').textContent = `${file.name}: ${i + 1}쪽 OCR 중 (스캔 페이지)`;
+      if (!ocrCount) { $('status').textContent += ' · 처음엔 인식 모델 18MB를 받습니다'; await PaddleOCR.init(); }
       text = await ocrPage(pages[i].page); ocrCount++;
     } else text = linesToMd(pages[i].lines, body, opt);
     if (opt.sep && i) md.push(`\n---\n<!-- ${i + 1}쪽 -->\n`);
@@ -222,7 +238,6 @@ async function add(files) {
       $('status').textContent = `오류 (${f.name}): ${e.message}`;
     }
   }
-  if (ocrWorker) { await ocrWorker.terminate(); ocrWorker = null; }
 }
 
 $('out').oninput = () => { if (current >= 0) results[current].md = $('out').value; };
