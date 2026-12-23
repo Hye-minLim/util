@@ -160,7 +160,12 @@ async function findText(canvas, img, shapes) {
   const raw = await PaddleOCR.read(canvas, { limit: 1600, onProgress: (i, n) => $('status').textContent = `글자 인식 중… ${i}/${n}` });
   const lines = [];
   for (const l of raw) {
-    if (!/[\p{L}\p{N}]/u.test(l.text) || l.conf < 0.5 || (l.text.length <= 2 && l.conf < 0.75)) continue;
+    // 줄 앞뒤에 혼자 붙은 '!'·'|'는 테두리·아이콘 조각을 글자로 읽은 것
+    const lead = l.chars.length && /^[!|¦]$/.test(l.chars[0].c);   // 앞 기호 자리는 대개 띄어쓰기
+    while (l.chars.length && /^[!|¦\s]$/.test(l.chars[0].c)) l.chars.shift();
+    while (l.chars.length && /^[!|¦\s]$/.test(l.chars[l.chars.length - 1].c)) l.chars.pop();
+    l.text = l.text.replace(/^[!|¦\s]+|[!|¦\s]+$/g, '');
+    if (!l.chars.length || !/[\p{L}\p{N}]/u.test(l.text) || l.conf < 0.5 || (l.text.length <= 2 && l.conf < 0.75)) continue;
     tighten(img, l);
     // 띄어쓰기 단위 조각 (색을 단어마다 따로 재기 위해); 경계는 앞뒤 글자의 중간
     const pieces = [];
@@ -172,16 +177,31 @@ async function findText(canvas, img, shapes) {
     }
     pieces[pieces.length - 1].x1 = l.x1;
     pieces[0].t = pieces[0].t.trimStart();
-    lines.push({ text: l.text, x0: l.x0, y0: l.y0, x1: l.x1, y1: l.y1, h: l.y1 - l.y0, conf: l.conf * 100, pieces });
+    lines.push({ text: l.text, x0: l.x0, y0: l.y0, x1: l.x1, y1: l.y1, h: l.y1 - l.y0, conf: l.conf * 100, pieces, lead });
+  }
+  // 같은 높이에 바로 붙어 있는 조각은 한 줄 (인식기가 괄호·숫자 앞에서 줄을 끊는 경우)
+  lines.sort((a, b) => a.x0 - b.x0);
+  for (let i = 0; i < lines.length; i++) for (let j = i + 1; j < lines.length; j++) {
+    const a = lines[i], b = lines[j], h = Math.min(a.h, b.h), gap = b.x0 - a.x1;
+    if (Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0) < h * 0.6 || Math.max(a.h, b.h) > h * 1.35 || gap < -h * 0.3 || gap > h * 0.8) continue;
+    const mid = (a.x1 + b.x0) / 2;
+    a.pieces[a.pieces.length - 1].x1 = mid; b.pieces[0].x0 = mid;
+    if (gap > h * 0.15 || b.lead) { a.text += ' '; b.pieces[0].t = ' ' + b.pieces[0].t; }
+    Object.assign(a, { text: a.text + b.text, pieces: a.pieces.concat(b.pieces), x1: b.x1, y0: Math.min(a.y0, b.y0), y1: Math.max(a.y1, b.y1), conf: Math.min(a.conf, b.conf) });
+    a.h = a.y1 - a.y0;
+    lines.splice(j, 1); j = i;
   }
   // 글자 획을 도형으로 잘못 잡은 것 제거
+  // 줄 상자에 대부분 겹치는 작은 도형(괄호 등 끝 글자 윤곽)도 같음. 줄을 통째로 감싸는 글상자는 남김
+  const inside = (l, s) => Math.max(0, Math.min(l.x1, s.x + s.w) - Math.max(l.x0, s.x)) * Math.max(0, Math.min(l.y1, s.y + s.h) - Math.max(l.y0, s.y)) / (s.w * s.h);
   for (let i = shapes.length - 1; i >= 0; i--)
-    if (lines.some(l => contains(box(l), shapes[i], l.h * 0.3))) shapes.splice(i, 1);
+    if (lines.some(l => contains(box(l), shapes[i], l.h * 0.3) ||
+        (shapes[i].h < l.h * 1.6 && inside(l, shapes[i]) > 0.6 && !contains(shapes[i], box(l))))) shapes.splice(i, 1);
   return lines;
 }
 
 // 글자 색(단어마다), 굵기
-function textColors(img, lines) {
+function textColors(img, lines, font) {
   const inkColor = (bg, x0, y0, x1, y1) => {
     const ink = [];
     for (const p of rectPts(x0 | 0, y0 | 0, x1 | 0, y1 | 0)) { const c = px(img, ...p); const d = dist(c, bg); if (d > 60) ink.push([d, c]); }
@@ -223,10 +243,35 @@ function textColors(img, lines) {
     }
     if (!l.runs.length) l.runs = [{ text: l.text, color: l.color }];
   }
-  // 그림 안의 다른 줄보다 눈에 띄게 진하면 굵은 글씨로
+  // 굵기 ① 줄마다: 그림 안의 다른 줄보다 획이 눈에 띄게 두꺼우면 굵게 (두 글자 이하 짧은 줄은 측정이 불안정해 제외)
+  // ② 그림 전체: 연한 쪽 줄(하위 25%)까지 '굵게'로 그린 같은 글자만큼 잉크가 진하면 전부 굵은 글씨인 그림 → ①의 기준이 없으므로 모두 굵게
+  //    (잉크 총량은 번짐·해상도에 거의 안 변함. 1.4 = 보통(0)~굵게(1) 눈금에서 원본 글꼴 차이를 감안한 여유)
   const mid = median(lines.map(l => l.ink));
-  // 두 글자 이하 짧은 줄은 획 두께 측정이 불안정해 제외
-  for (const l of lines) l.bold = lines.length >= 3 && l.ink > mid * 1.3 && l.text.replace(/\s/g, "").length >= 3;
+  const q = l => { const r = renderedInk(l, font, false); return (inkCount(img, l) - r) / Math.max(1, renderedInk(l, font, true) - r); };
+  const qs = lines.map(q).sort((a, b) => a - b), allBold = qs.length > 0 && qs[Math.floor(qs.length * 0.25)] > 1.4;
+  for (const l of lines) {
+    const n = l.text.replace(/\s/g, '').length;
+    l.bold = (allBold && n >= 2) || (lines.length >= 3 && l.ink > mid * 1.3 && n >= 3);
+  }
+}
+// 잉크 총량 = 픽셀마다 '바탕→글자색' 사이 어디쯤인지(0~1)의 합. 번짐·해상도가 달라도 거의 그대로임
+const inkCount = (img, l) => {
+  const dc = Math.max(1, dist(l.color, l.bg));
+  let n = 0;
+  for (const p of rectPts(l.x0 | 0, l.y0 | 0, Math.ceil(l.x1) - 1, Math.ceil(l.y1) - 1)) n += Math.min(1, dist(px(img, ...p), l.bg) / dc);
+  return n;
+};
+function renderedInk(l, font, bold) {
+  const f = lineFit(l, font, bold), X0 = l.x0 | 0, Y0 = l.y0 | 0, w = Math.ceil(l.x1) - X0, h = Math.ceil(l.y1) - Y0;
+  if (w < 1 || h < 1) return 0;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  g.font = `${bold ? 'bold ' : ''}${f.em}px "${font}", sans-serif`;
+  g.fillText(l.text, f.origin - X0, f.base - Y0);
+  const a = g.getImageData(0, 0, w, h).data;
+  let n = 0;
+  for (let i = 3; i < a.length; i += 4) n += a[i] / 255;
+  return n;
 }
 
 // 글자를 그 주변 바탕색으로 지운 사본 (도형·선 검출용)
@@ -354,20 +399,35 @@ function styleShape(img, s) {
   }
   // 연한 회색 상자처럼 바깥과 채움색 차이가 작으면 기준도 낮춤
   const thr = Math.max(8, Math.min(40, dist(s.outside, s.fill) * 0.5));
-  const edge = { l: [], r: [], t: [], b: [] }, bands = [], bandCols = [];
+  const recs = [];
   for (const p of probes) {
     let i = 0;
     for (; i < p.n; i++) if (dist(px(img, p.x + p.dx * i, p.y + p.dy * i), s.outside) > thr) break;
     if (i >= p.n) continue;
-    const ex = p.x + p.dx * i, ey = p.y + p.dy * i;
-    edge[p.side].push(p.dx ? ex : ey);
-    let b = 0;
-    for (; b < 25; b++) {
+    const ex = p.x + p.dx * i, ey = p.y + p.dy * i, cols = [];
+    for (let b = 0; b < 25; b++) {
       const c = px(img, ex + p.dx * b, ey + p.dy * b);
       if (dist(c, s.fill) < Math.max(thr, 20)) break;
-      bandCols.push(c);
+      cols.push(c);
     }
-    bands.push(b);
+    recs.push({ side: p.side, e: p.dx ? ex : ey, dir: p.dx || p.dy, cols });
+  }
+  // 테두리 띠 가장자리는 채움색과 섞여 번지므로 탐침마다 채움색과 가장 다른 픽셀(띠 한가운데)을 골라 그 중간값
+  // (변에 닿은 화살표 등에 걸린 탐침 몇 개는 중간값에 묻힘)
+  const cores = recs.filter(r => r.cols.length).map(r => r.cols.reduce((a, c) => dist(c, s.fill) > dist(a, s.fill) ? c : a));
+  s.line = cores.length ? medianColor(cores) : null;
+  // 띠 앞뒤에 테두리 색이 아닌 픽셀이 2개 이상이면(바깥 그림자 등) 테두리에서 뺌
+  // (윤곽을 테두리 안쪽에서 잡으면 바깥색 = 테두리색이므로 '같음'까지 허용)
+  const isLine = c => s.line && dist(c, s.line) < dist(c, s.fill) && dist(c, s.line) <= dist(c, s.outside);
+  const edge = { l: [], r: [], t: [], b: [] }, bands = [];
+  for (const r of recs) {
+    let lead = r.cols.findIndex(isLine), trail = 0;
+    if (lead < 0) lead = 0;
+    while (trail < r.cols.length - lead && !isLine(r.cols[r.cols.length - 1 - trail])) trail++;
+    if (lead < 2) lead = 0;
+    if (trail < 2) trail = 0;
+    edge[r.side].push(r.e + r.dir * lead);
+    bands.push(Math.max(0, r.cols.length - lead - trail));
   }
   if (edge.l.length && edge.r.length && edge.t.length && edge.b.length) {
     const L = median(edge.l), R = median(edge.r) + 1, T = median(edge.t), B = median(edge.b) + 1;
@@ -377,13 +437,58 @@ function styleShape(img, s) {
     }
   }
   let bw = median(bands);
-  s.line = bw > 0 ? medianColor(bandCols) : null;
+  if (!bw) s.line = null;
   if (s.line && dist(s.line, s.fill) < 40) { s.line = null; bw = 0; }
   // 바깥색과 채움색의 중간색이면 테두리가 아니라 경계의 번짐(안티에일리어싱)
   if (s.line && bw <= 2 && dist(s.outside, s.line) + dist(s.line, s.fill) < dist(s.outside, s.fill) * 1.15) { s.line = null; bw = 0; }
-  if (bw > Math.min(s.w, s.h) * 0.3) { s.fill = s.line; s.line = null; bw = 0; }
+  if (s.line && median(recs.map(r => r.cols.length)) > Math.min(s.w, s.h) * 0.3) { s.fill = s.line; s.line = null; bw = 0; }   // 판정은 그림자 빼기 전 띠 길이로
   s.bw = bw;
   s.radius = Math.min(s.radius, Math.min(s.w, s.h) / 2);
+}
+
+// 테두리 있는 원 안을 가로지르는 색 띠(배지 머리띠 등) → 원 모양대로 잘린 다각형. 띠를 찾은 원 안의 다른 도형은 원·띠의 조각이라 버림
+function circleBands(clean, shapes) {
+  const im = clean.getContext('2d').getImageData(0, 0, clean.width, clean.height);
+  for (const s of shapes.filter(s => s.type === 'ellipse' && s.line && s.bw > 0)) {
+    const cx = s.x + s.w / 2, cy = s.y + s.h / 2, rx = s.w / 2 - s.bw, ry = s.h / 2 - s.bw;
+    if (rx < 15 || ry < 15) continue;
+    const half = y => rx * Math.sqrt(Math.max(0, 1 - ((y - cy) / ry) ** 2));
+    // 가로로 9곳을 찍어 모두 같은 색이고 채움색과 다르면 띠의 한 행 (글자는 이미 지워진 사본이라 안 걸림)
+    const rows = [];
+    for (let y = Math.ceil(cy - ry) + 1; y < cy + ry - 1; y++) {
+      const hw = half(y);
+      let c = null;
+      if (hw >= 6) {
+        const cols = []; for (let k = -4; k <= 4; k++) cols.push(px(im, cx + hw * 0.85 * k / 4, y));
+        const m = medianColor(cols);
+        if (dist(m, s.fill) > 60 && cols.every(q => dist(q, m) < 45)) c = m;
+      }
+      rows.push([y, c]);
+    }
+    const bands = [];
+    for (let i = 0; i < rows.length;) {
+      if (!rows[i][1]) { i++; continue; }
+      let j = i; while (j + 1 < rows.length && rows[j + 1][1] && dist(rows[j + 1][1], rows[i][1]) < 45) j++;
+      if (j - i + 1 >= 4 && half(rows[(i + j) >> 1][0]) > rx * 0.5) {   // 원 가장자리에 걸친 좁은 조각(테두리 오차)은 띠가 아님
+        const ya = rows[i][0] - 0.5, yb = rows[j][0] + 0.5, R = y => half(y) + 1, pts = [];   // 1px 테두리 쪽으로 겹쳐 틈 없게
+        for (let y = ya; y < yb; y += 2) pts.push([cx - R(y), y]);
+        pts.push([cx - R(yb), yb], [cx + R(yb), yb]);
+        for (let y = yb - 2; y > ya; y -= 2) pts.push([cx + R(y), y]);
+        pts.push([cx + R(ya), ya]);
+        const xs = pts.map(p => p[0]);
+        bands.push({ type: 'poly', band: true, pts, x: Math.min(...xs), y: ya, w: Math.max(...xs) - Math.min(...xs), h: yb - ya,
+          fill: medianColor(rows.slice(i, j + 1).map(r => r[1])), line: null, bw: 0, radius: 0, outside: s.fill });
+      }
+      i = j + 1;
+    }
+    if (!bands.length) continue;
+    for (let k = shapes.length - 1; k >= 0; k--) {
+      const o = shapes[k];
+      if (o !== s && contains({ x: s.x - 2, y: s.y - 2, w: s.w + 4, h: s.h + 4 }, o)) shapes.splice(k, 1);
+    }
+    shapes.splice(shapes.indexOf(s) + 1, 0, ...bands);   // 원 위에 그림
+    s.banded = true;
+  }
 }
 
 // ---------- 3. 선·화살표, 남는 그림 ----------
@@ -595,7 +700,7 @@ function placeText(lines, shapes) {
     t.y0 = ls[0].y0; t.y1 = ls[ls.length - 1].y1;
     t.pitch = ls.length > 1 ? (ls[ls.length - 1].y0 - ls[0].y0) / (ls.length - 1) : t.em * 1.2;   // 줄 윗선 간격
     t.color = ls[0].color;
-    t.bold = ls.every(l => l.bold);
+    t.bold = ls.filter(l => l.bold).length * 2 > ls.length;   // 여러 줄이면 과반으로
     t.text = ls.map(l => l.text);
   }
   return out;
@@ -801,17 +906,26 @@ async function run(blob, name) {
     if ($('ocr').checked) {
       $('status').textContent = '글자 인식 중… (처음엔 인식 모델 18MB를 받습니다)';
       texts = await findText(canvas, img, shapes);
-      textColors(img, texts);
+      textColors(img, texts, $('font').value);
     }
     const clean = eraseText(canvas, texts);
+    circleBands(clean, shapes);
     $('status').textContent = '선·화살표 찾는 중…';
     const { lines, pics } = findStrokes(cv, clean, shapes, bg, $('pics').checked);
+    // 띠까지 찾은 원은 원+띠로 다 설명됨: 그 안에 남는 것은 테두리 위치 오차라 버림
+    for (const s of shapes.filter(s => s.banded)) {
+      const zone = { x: s.x - 4, y: s.y - 4, w: s.w + 8, h: s.h + 8 };
+      for (const arr of [lines, pics]) for (let i = arr.length - 1; i >= 0; i--) {
+        const o = arr[i], ob = o.x1 !== undefined ? { x: Math.min(o.x1, o.x2), y: Math.min(o.y1, o.y2), w: Math.abs(o.x2 - o.x1), h: Math.abs(o.y2 - o.y1) } : o;
+        if (contains(zone, ob)) arr.splice(i, 1);
+      }
+    }
     if ($('vec').checked) {
       $('status').textContent = '아이콘 벡터화 중…';
       // 꼭짓점 5개 이상 다각형 = 원·아이콘을 각지게 근사한 것. 맞닿은 다각형·선·조각까지 한 무리로 묶어 통째로 벡터화
       const near = (a, b) => a.x - 3 <= b.x + b.w && b.x - 3 <= a.x + a.w && a.y - 3 <= b.y + b.h && b.y - 3 <= a.y + a.h;
       const lbox = l => ({ x: Math.min(l.x1, l.x2), y: Math.min(l.y1, l.y2), w: Math.abs(l.x2 - l.x1), h: Math.abs(l.y2 - l.y1) });
-      const small = s => Math.max(s.w, s.h) < Math.min(W, H) * 0.15;   // 글자 담는 큰 도형은 도형으로 둠
+      const small = s => !s.band && Math.max(s.w, s.h) < Math.min(W, H) * 0.15;   // 글자 담는 큰 도형·원 머리띠는 도형으로 둠
       for (const seed of shapes.filter(s => s.type === 'poly' && s.pts.length >= 5 && small(s))) {
         if (!shapes.includes(seed)) continue;   // 이미 다른 무리에 들어감
         const grp = new Set([seed]), box = { x: seed.x, y: seed.y, w: seed.w, h: seed.h };
