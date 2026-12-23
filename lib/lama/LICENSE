@@ -1,0 +1,17 @@
+LaMa (big-lama) inpainting model — Resolution-robust Large Mask Inpainting with Fourier Convolutions
+Original: https://github.com/advimman/lama (Samsung AI Center)
+ONNX export: https://huggingface.co/Carve/LaMa-ONNX (lama_fp32.onnx)
+Modified here: weights stored as float16 with Cast nodes back to float32, file split into 3 parts
+(lama_f16w.onnx.part0..2, concatenate in order).
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use these files except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

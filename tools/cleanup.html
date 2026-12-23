@@ -40,6 +40,7 @@
       <span class="seg"><button id="mBrush" class="on">🖌 붓으로 칠하기</button><button id="mTap">👆 눌러서 선택</button></span>
       <label id="brushBox">붓 크기 <input type="range" id="brush" min="5" max="150" value="40"></label>
       <span id="tapBox" hidden><button id="erase" class="go" disabled>✓ 선택한 것 지우기</button> <button id="unsel" disabled>선택 취소</button></span>
+      <label title="자연스럽게: 처음 한 번 106MB를 받고 몇 초 더 걸립니다 · 빠르게: 28MB, 1초 안팎">품질 <select id="quality"><option value="lama">자연스럽게</option><option value="migan">빠르게</option></select></label>
       <button id="undo" disabled>↶ 되돌리기</button>
       <button id="redo" disabled>↷ 다시</button>
       <button id="hold" title="누르고 있는 동안 원본을 보여 줍니다">원본 보기 (누르고 있기)</button>
@@ -80,7 +81,9 @@ async function load(blob, fname) {
     type = blob.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
     $('editor').hidden = false;
     status((tapMode ? '지울 물체를 누르세요' : '지울 부분을 붓으로 칠하세요') + (k < 1 ? ` (긴 변 ${MAX_SIDE}px로 줄였습니다)` : ''));
-    loadModel().catch(e => status('모델을 불러오지 못했습니다: ' + e.message));   // 칠하는 동안 미리 받음
+    const ready = status.bind(null, $('status').textContent);
+    ($('quality').value === 'lama' ? loadLama() : loadModel())   // 칠하는 동안 미리 받음
+      .then(() => { if (!busy && !sel.length) ready(); }, e => status('모델을 불러오지 못했습니다: ' + e.message));
     if (tapMode) encode();
   } catch (e) { status('사진을 읽지 못했습니다: ' + e.message); }
 }
@@ -115,30 +118,115 @@ mask.addEventListener('pointercancel', end);
 // ---------- 지우기 ----------
 async function clean() {
   busy = true; painted = false; $('stage').classList.add('busy'); updateButtons();
-  status('지우는 중… (처음엔 모델 28MB를 받습니다)');
+  const natural = $('quality').value === 'lama';
+  status(natural ? '지우는 중…' : '지우는 중… (처음엔 모델 28MB를 받습니다)');
   try {
-    const s = await loadModel();
     const W = view.width, H = view.height, n = W * H;
     const px = vg.getImageData(0, 0, W, H), m = mg.getImageData(0, 0, W, H).data;
-    const img = new Uint8Array(3 * n), msk = new Uint8Array(n);
-    for (let i = 0; i < n; i++) {
-      img[i] = px.data[i * 4]; img[n + i] = px.data[i * 4 + 1]; img[2 * n + i] = px.data[i * 4 + 2];
-      msk[i] = m[i * 4 + 3] > 0 ? 0 : 255;   // 모델 약속: 0 = 지울 곳, 255 = 남길 곳
+    if (natural) {
+      const s = await loadLama(), t0 = performance.now();
+      status('지우는 중…');
+      const res = await inpaintLama(s, px, m, W, H);
+      if (res) { history.push(px); future = []; ver++; vg.putImageData(res, 0, 0); }
+      status(`완료 (${((performance.now() - t0) / 1000).toFixed(1)}초) — 더 지울 곳을 고르거나 다운로드하세요`);
+    } else {
+      const s = await loadModel();
+      const img = new Uint8Array(3 * n), msk = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        img[i] = px.data[i * 4]; img[n + i] = px.data[i * 4 + 1]; img[2 * n + i] = px.data[i * 4 + 2];
+        msk[i] = m[i * 4 + 3] > 0 ? 0 : 255;   // 모델 약속: 0 = 지울 곳, 255 = 남길 곳
+      }
+      const t0 = performance.now();
+      const out = (await s.run({ image: new ort.Tensor('uint8', img, [1, 3, H, W]), mask: new ort.Tensor('uint8', msk, [1, 1, H, W]) })).result.data;
+      history.push(px); future = []; ver++;
+      const res = vg.createImageData(W, H);
+      for (let i = 0; i < n; i++) { res.data[i * 4] = out[i]; res.data[i * 4 + 1] = out[n + i]; res.data[i * 4 + 2] = out[2 * n + i]; res.data[i * 4 + 3] = 255; }
+      vg.putImageData(res, 0, 0);
+      status(`완료 (${((performance.now() - t0) / 1000).toFixed(1)}초) — 더 지울 곳을 고르거나 다운로드하세요`);
     }
-    const t0 = performance.now();
-    const out = (await s.run({ image: new ort.Tensor('uint8', img, [1, 3, H, W]), mask: new ort.Tensor('uint8', msk, [1, 1, H, W]) })).result.data;
-    history.push(px); future = []; ver++;
-    const res = vg.createImageData(W, H);
-    for (let i = 0; i < n; i++) { res.data[i * 4] = out[i]; res.data[i * 4 + 1] = out[n + i]; res.data[i * 4 + 2] = out[2 * n + i]; res.data[i * 4 + 3] = 255; }
-    vg.putImageData(res, 0, 0);
-    status(`완료 (${((performance.now() - t0) / 1000).toFixed(1)}초) — 더 지울 곳을 고르거나 다운로드하세요`);
   } catch (e) {
-    console.error(e);
-    status('오류: ' + (e?.message || e));
+    console.error(e); status('오류: ' + (e?.message || e));
   }
   mg.clearRect(0, 0, mask.width, mask.height); sel = [];
   busy = false; $('stage').classList.remove('busy'); updateButtons();
   if (tapMode) encode();   // 다음 누르기를 빠르게: 바뀐 사진을 미리 분석
+}
+
+// ---------- 자연스럽게: LaMa (512×512 고정 입력, 가중치는 16비트로 줄여 3조각으로 나눠 둠 — Pages 파일 100MB 제한) ----------
+let lama = null;
+function loadLama() {
+  if (!lama) {
+    lama = (async () => {
+      const TOTAL = 106290728, parts = [];
+      let got = 0;
+      for (let i = 0; i < 3; i++) {
+        const r = await fetch(new URL(`../lib/lama/lama_f16w.onnx.part${i}`, location.href));
+        if (!r.ok) throw new Error(`모델 파일을 받지 못했습니다 (${r.status})`);
+        const rd = r.body.getReader();
+        for (;;) {
+          const { done, value } = await rd.read();
+          if (done) break;
+          parts.push(value); got += value.length;
+          status(`지우는 모델 받는 중… ${Math.round(got / TOTAL * 100)}% (처음 한 번만 106MB)`);
+        }
+      }
+      const buf = new Uint8Array(got);
+      let o = 0; for (const p of parts) { buf.set(p, o); o += p.length; }
+      status('지우는 모델 준비 중…');
+      return ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
+    })();
+    lama.catch(() => lama = null);
+  }
+  return lama;
+}
+// 지울 곳 둘레로 (가장 긴 변 + 256px, 최소 512) 정사각형을 잘라 512로 맞춰 채운 뒤 다시 키워 지울 곳에만 부드럽게 붙임
+// shortcut: 멀리 떨어진 여러 곳을 한 번에 지우면 잘라낸 범위가 커져 덜 선명함 — 필요하면 덩어리별로 나눠 처리
+async function inpaintLama(s, px, m, W, H) {
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (m[(y * W + x) * 4 + 3]) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  if (x1 < 0) return null;
+  const S = Math.max(512, Math.max(x1 - x0, y1 - y0) + 256), cw = Math.min(S, W), ch = Math.min(S, H);
+  const cx = Math.max(0, Math.min(W - cw, Math.round((x0 + x1 - cw) / 2))), cy = Math.max(0, Math.min(H - ch, Math.round((y0 + y1 - ch) / 2)));
+  const N = 512, NN = N * N, c = document.createElement('canvas'); c.width = c.height = N;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(view, cx, cy, cw, ch, 0, 0, N, N);
+  const d = g.getImageData(0, 0, N, N).data, img = new Float32Array(3 * NN), hole = new Float32Array(NN);
+  for (let i = 0; i < NN; i++) { img[i] = d[i * 4] / 255; img[NN + i] = d[i * 4 + 1] / 255; img[2 * NN + i] = d[i * 4 + 2] / 255; }
+  g.clearRect(0, 0, N, N); g.drawImage(mask, cx, cy, cw, ch, 0, 0, N, N);
+  const md = g.getImageData(0, 0, N, N).data;
+  for (let i = 0; i < NN; i++) hole[i] = md[i * 4 + 3] ? 1 : 0;
+  const out = (await s.run({ image: new ort.Tensor('float32', img, [1, 3, N, N]), mask: new ort.Tensor('float32', hole, [1, 1, N, N]) })).output.data;
+  const oi = g.createImageData(N, N);
+  for (let i = 0; i < NN; i++) { oi.data[i * 4] = out[i]; oi.data[i * 4 + 1] = out[NN + i]; oi.data[i * 4 + 2] = out[2 * NN + i]; oi.data[i * 4 + 3] = 255; }
+  g.putImageData(oi, 0, 0);
+  const u = document.createElement('canvas'); u.width = cw; u.height = ch;
+  const ug = u.getContext('2d', { willReadFrequently: true }); ug.imageSmoothingQuality = 'high';
+  ug.drawImage(c, 0, 0, N, N, 0, 0, cw, ch);
+  const fill = ug.getImageData(0, 0, cw, ch).data;
+  // 붙일 비율: 지울 곳은 1, 바깥으로 r픽셀에 걸쳐 0으로 (경계 자국 방지)
+  const r = Math.max(2, Math.round(cw / N * 2)), a = new Float32Array(cw * ch), tmp = new Float32Array(cw * ch);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) a[y * cw + x] = m[((cy + y) * W + cx + x) * 4 + 3] ? 1 : 0;
+  const blur = (src, dst, len, n, step, stride) => {
+    for (let k = 0; k < n; k++) {
+      const b = k * stride;
+      let acc = 0;
+      for (let i = -r; i <= r; i++) acc += src[b + Math.max(0, Math.min(len - 1, i)) * step];
+      for (let i = 0; i < len; i++) {
+        dst[b + i * step] = acc / (2 * r + 1);
+        acc += src[b + Math.min(len - 1, i + r + 1) * step] - src[b + Math.max(0, i - r) * step];
+      }
+    }
+  };
+  blur(a, tmp, cw, ch, 1, cw); blur(tmp, a, ch, cw, cw, 1);
+  const res = new ImageData(new Uint8ClampedArray(px.data), W, H);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    const i = y * cw + x, al = Math.min(1, a[i] * 2);
+    if (!al) continue;
+    const j = ((cy + y) * W + cx + x) * 4, f = i * 4;
+    for (let k = 0; k < 3; k++) res.data[j + k] = px.data[j + k] * (1 - al) + fill[f + k] * al;
+  }
+  return res;
 }
 
 // ---------- 눌러서 선택: SlimSAM(Segment Anything 경량판)으로 누른 물체의 윤곽을 찾아 붓 자국처럼 칠함 ----------
