@@ -44,7 +44,7 @@
       <option value="polygon">직선 (각지게)</option>
       <option value="pixel">픽셀 그대로</option>
     </select></label>
-    <label title="테두리의 바탕색(흰색이 아니어도)과 이어진 영역을 투명하게 합니다. 그림 안의 같은 색은 남깁니다"><input type="checkbox" id="bgcut"> 배경 지우기</label>
+    <label title="테두리의 바탕색(흰색이 아니어도)과 이어진 영역을 투명하게 합니다. 그림 안의 같은 색은 남깁니다"><input type="checkbox" id="bgcut" checked> 배경 지우기</label>
     <label title="바탕색과 이만큼 다른 색까지 배경으로 봅니다 (가장자리에 바탕색이 남으면 키우기)">배경 허용차 <input type="range" id="bgtol" min="0" max="100" value="30"><span id="bgtolV">30</span></label>
     <label title="결과 크기를 줄이기 위해 경로를 단순화합니다"><input type="checkbox" id="opt" checked> 파일 크기 줄이기</label>
   </div>
@@ -194,6 +194,8 @@ async function convert() {
     const t0 = performance.now();
     const px = new Uint8Array(c.getContext('2d').getImageData(0, 0, c.width, c.height).data.buffer);
     if ($('bgcut').checked) clearBg(px, c.width, c.height, +$('bgtol').value);
+    // 흑백 엔진은 투명을 검정(그림)으로 봄 → 투명 자리는 흰색(=그리지 않는 바탕)으로
+    if ($('kind').value === 'bw') for (let j = 0; j < px.length; j += 4) if (px[j + 3] < 128) px[j] = px[j + 1] = px[j + 2] = px[j + 3] = 255;
     if ($('kind').value === 'color') flatten(px, c.width, c.height);
     svg = vt.vectorize_rgba(px, c.width, c.height, options());
     // 좌표는 변환한 크기 그대로 두고(viewBox), 보이는 크기는 원본과 같게
