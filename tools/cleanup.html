@@ -142,7 +142,7 @@ async function clean() {
 }
 
 // ---------- 눌러서 선택: SlimSAM(Segment Anything 경량판)으로 누른 물체의 윤곽을 찾아 붓 자국처럼 칠함 ----------
-let tapMode = false, sam = null, embed = null, sel = [];   // sel: 물체를 하나 고를 때마다 그 전 마스크를 쌓음 (하나씩 되돌리기용)
+let tapMode = false, sam = null, embed = null, sel = [];   // sel: 고른 물체마다 저해상도 마스크(캔버스) — 다시 누르면 그 물체만 빼고 다시 그림
 function setMode(t) {
   tapMode = t; $('mBrush').classList.toggle('on', !t); $('mTap').classList.toggle('on', t);
   $('brushBox').hidden = t; $('tapBox').hidden = !t; $('stage').classList.toggle('tap', t);
@@ -152,9 +152,26 @@ function setMode(t) {
 }
 $('mBrush').onclick = () => setMode(false);
 $('mTap').onclick = () => setMode(true);
-const selMsg = () => `물체 ${sel.length}개 선택됨 — 더 누르거나 [선택한 것 지우기] (Enter)`;
+const selMsg = () => sel.length ? `물체 ${sel.length}개 선택됨 — 더 누르거나(다시 누르면 해제) [선택한 것 지우기] (Enter)` : '지울 물체를 누르세요';
+function drawSel() {
+  const W = mask.width, H = mask.height, d = Math.max(2, Math.round(Math.max(W, H) / 400));   // 테두리까지 지우도록 조금 넓힘
+  mg.clearRect(0, 0, W, H); mg.imageSmoothingEnabled = true;
+  for (const o of sel) for (let a = 0; a < 16; a++) mg.drawImage(o.c, d * Math.cos(a * Math.PI / 8), d * Math.sin(a * Math.PI / 8), W, H);
+  updateButtons(); status(selMsg());
+}
+// 누른 곳이 이미 고른 물체 안(가장자리 1칸 여유)이면 그 물체 번호
+function hitSel(x, y) {
+  for (let n = sel.length - 1; n >= 0; n--) {
+    const { im } = sel[n], lx = Math.floor(x * im.width / mask.width), ly = Math.floor(y * im.height / mask.height);
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const xx = lx + dx, yy = ly + dy;
+      if (xx >= 0 && yy >= 0 && xx < im.width && yy < im.height && im.data[(yy * im.width + xx) * 4 + 3]) return n;
+    }
+  }
+  return -1;
+}
 $('erase').onclick = () => { if (sel.length && !busy) clean(); };
-$('unsel').onclick = () => { if (busy) return; mg.clearRect(0, 0, mask.width, mask.height); sel = []; updateButtons(); status('지울 물체를 누르세요'); };
+$('unsel').onclick = () => { if (busy) return; sel = []; drawSel(); };
 function loadSam() {
   if (!sam) {
     const u = f => new URL('../lib/slimsam/' + f, location.href).href, o = { executionProviders: ['wasm'] };
@@ -181,6 +198,8 @@ function encode() {
   return embed = e;
 }
 async function pick([x, y]) {
+  const n = hitSel(x, y);
+  if (n >= 0) { sel.splice(n, 1); return drawSel(); }   // 고른 물체를 다시 누르면 해제
   busy = true; $('stage').classList.add('busy'); updateButtons();
   status('물체 찾는 중… (처음엔 모델 14MB를 받습니다)');
   let found = false;
@@ -200,23 +219,20 @@ async function pick([x, y]) {
     }
     if (found) {
       g.putImageData(im, 0, 0);
-      sel.push(mg.getImageData(0, 0, mask.width, mask.height));
-      const W = mask.width, H = mask.height, d = Math.max(2, Math.round(Math.max(W, H) / 400));   // 테두리까지 지우도록 조금 넓힘
-      mg.imageSmoothingEnabled = true;
-      for (let a = 0; a < 16; a++) mg.drawImage(c, d * Math.cos(a * Math.PI / 8), d * Math.sin(a * Math.PI / 8), W, H);
+      sel.push({ c, im });
     } else status('여기서는 물체를 찾지 못했습니다 — 붓으로 칠해 보세요');
   } catch (err) {
     console.error(err);
     status('오류: ' + (err?.message || err));
   }
   busy = false; $('stage').classList.remove('busy'); updateButtons();
-  if (found) status(selMsg());
+  if (found) drawSel();
 }
 
 // ---------- 되돌리기·비교·저장 ----------
 $('undo').onclick = () => {
   if (busy) return;
-  if (sel.length) { mg.putImageData(sel.pop(), 0, 0); updateButtons(); status(sel.length ? selMsg() : '지울 물체를 누르세요'); return; }   // 지우기 전이면 마지막 선택부터 취소
+  if (sel.length) { sel.pop(); return drawSel(); }   // 지우기 전이면 마지막 선택부터 취소
   if (!history.length) return; ver++; future.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(history.pop(), 0, 0); updateButtons(); };
 $('redo').onclick = () => { if (!future.length || busy) return; ver++; history.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(future.pop(), 0, 0); updateButtons(); };
 let held = null;
