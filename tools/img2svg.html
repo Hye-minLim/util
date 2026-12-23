@@ -44,6 +44,8 @@
       <option value="polygon">직선 (각지게)</option>
       <option value="pixel">픽셀 그대로</option>
     </select></label>
+    <label title="테두리의 바탕색(흰색이 아니어도)과 이어진 영역을 투명하게 합니다. 그림 안의 같은 색은 남깁니다"><input type="checkbox" id="bgcut"> 배경 지우기</label>
+    <label title="바탕색과 이만큼 다른 색까지 배경으로 봅니다 (가장자리에 바탕색이 남으면 키우기)">배경 허용차 <input type="range" id="bgtol" min="0" max="100" value="30"><span id="bgtolV">30</span></label>
     <label title="결과 크기를 줄이기 위해 경로를 단순화합니다"><input type="checkbox" id="opt" checked> 파일 크기 줄이기</label>
   </div>
 
@@ -87,6 +89,33 @@ function options() {
   else if (kind === 'color') { if ($('colors').value) o.maxColors = Math.max(2, Math.min(64, +$('colors').value)); }
   else o.preset = kind;   // poster·photo: 엔진 기본값 묶음
   return o;
+}
+
+// 배경 지우기: 테두리에서 가장 흔한 색을 바탕색으로 보고, 테두리와 이어진 비슷한 색만 투명하게(그림 안의 같은 색은 남김)
+function clearBg(px, w, h, tol) {
+  const n = w * h, edge = [], cnt = new Map();
+  for (let x = 0; x < w; x++) edge.push(x, (h - 1) * w + x);
+  for (let y = 1; y < h - 1; y++) edge.push(y * w, y * w + w - 1);
+  let best = 0, rep = -1;
+  for (const i of edge) {
+    const j = i * 4;
+    if (px[j + 3] < 128) continue;
+    const key = (px[j] >> 3) << 10 | (px[j + 1] >> 3) << 5 | px[j + 2] >> 3, c = (cnt.get(key) || 0) + 1;
+    cnt.set(key, c); if (c > best) { best = c; rep = j; }
+  }
+  if (rep < 0) return 0;                       // 테두리가 이미 모두 투명
+  const R = px[rep], G = px[rep + 1], B = px[rep + 2], t2 = tol * tol * 3;
+  const seen = new Uint8Array(n), st = new Int32Array(n);
+  let sp = 0, cleared = 0;
+  for (const i of edge) if (!seen[i]) { seen[i] = 1; st[sp++] = i; }
+  while (sp) {
+    const i = st[--sp], j = i * 4;
+    if (px[j + 3] >= 128 && (px[j] - R) ** 2 + (px[j + 1] - G) ** 2 + (px[j + 2] - B) ** 2 > t2) continue;
+    px[j] = px[j + 1] = px[j + 2] = px[j + 3] = 0; cleared++;
+    const x = i % w;
+    for (const k of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) if (k >= 0 && k < n && !seen[k]) { seen[k] = 1; st[sp++] = k; }
+  }
+  return cleared;
 }
 
 // 아이콘·로고용 전처리: 반투명 가장자리는 불투명/투명 둘 중 하나로(외곽이 울퉁불퉁해지지 않게),
@@ -164,6 +193,7 @@ async function convert() {
     const vt = await loadVTracer(), c = src.canvas;
     const t0 = performance.now();
     const px = new Uint8Array(c.getContext('2d').getImageData(0, 0, c.width, c.height).data.buffer);
+    if ($('bgcut').checked) clearBg(px, c.width, c.height, +$('bgtol').value);
     if ($('kind').value === 'color') flatten(px, c.width, c.height);
     svg = vt.vectorize_rgba(px, c.width, c.height, options());
     // 좌표는 변환한 크기 그대로 두고(viewBox), 보이는 크기는 원본과 같게
@@ -182,7 +212,8 @@ async function convert() {
 
 // 옵션 바꾸면 잠깐 뒤 다시 변환
 const sync = () => {
-  $('speckleV').textContent = $('speckle').value; $('thrV').textContent = $('thr').value;
+  $('speckleV').textContent = $('speckle').value; $('thrV').textContent = $('thr').value; $('bgtolV').textContent = $('bgtol').value;
+  $('bgtol').disabled = !$('bgcut').checked;
   const k = $('kind').value;
   $('colors').disabled = k !== 'color'; $('thr').disabled = $('adaptive').disabled = k !== 'bw';
 };
