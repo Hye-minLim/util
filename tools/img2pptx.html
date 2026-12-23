@@ -243,15 +243,17 @@ function textColors(img, lines, font) {
     }
     if (!l.runs.length) l.runs = [{ text: l.text, color: l.color }];
   }
-  // 굵기 ① 줄마다: 그림 안의 다른 줄보다 획이 눈에 띄게 두꺼우면 굵게 (두 글자 이하 짧은 줄은 측정이 불안정해 제외)
-  // ② 그림 전체: 연한 쪽 줄(하위 25%)까지 '굵게'로 그린 같은 글자만큼 잉크가 진하면 전부 굵은 글씨인 그림 → ①의 기준이 없으므로 모두 굵게
-  //    (잉크 총량은 번짐·해상도에 거의 안 변함. 1.4 = 보통(0)~굵게(1) 눈금에서 원본 글꼴 차이를 감안한 여유)
+  // 굵기: 원본 잉크 총량을 같은 글자의 보통(0)~굵게(1) 렌더와 견준 값 q (원본 글꼴이 맑은 고딕보다 진하면 보통 글씨도 1 언저리)
+  // ① 줄마다: q > 1.45 이거나, 그림 안의 다른 줄보다 획이 눈에 띄게 두꺼우면 굵게 (두 글자 이하 짧은 줄은 획 측정 불안정)
+  // ② 그림 전체: 연한 쪽 줄(하위 25%)까지 q > 1.3 이면 전부 굵은 글씨인 그림 → 모두 굵게
+  //    (실측: 보통 굵기 본문 1.0~1.25, 굵은 줄 1.3~1.9. 한 글자 줄은 값이 튀어 뺌)
   const mid = median(lines.map(l => l.ink));
-  const q = l => { const r = renderedInk(l, font, false); return (inkCount(img, l) - r) / Math.max(1, renderedInk(l, font, true) - r); };
-  const qs = lines.map(q).sort((a, b) => a - b), allBold = qs.length > 0 && qs[Math.floor(qs.length * 0.25)] > 1.4;
+  for (const l of lines) { const r = renderedInk(l, font, false); l.q = (inkCount(img, l) - r) / Math.max(1, renderedInk(l, font, true) - r); }
+  const nOf = l => l.text.replace(/\s/g, '').length;
+  const qs = lines.filter(l => nOf(l) >= 2).map(l => l.q).sort((a, b) => a - b), allBold = qs.length > 0 && qs[Math.floor(qs.length * 0.25)] > 1.3;
   for (const l of lines) {
-    const n = l.text.replace(/\s/g, '').length;
-    l.bold = (allBold && n >= 2) || (lines.length >= 3 && l.ink > mid * 1.3 && n >= 3);
+    const n = nOf(l);
+    l.bold = (n >= 2 && (allBold || l.q > 1.45)) || (lines.length >= 3 && l.ink > mid * 1.3 && n >= 3);
   }
 }
 // 잉크 총량 = 픽셀마다 '바탕→글자색' 사이 어디쯤인지(0~1)의 합. 번짐·해상도가 달라도 거의 그대로임
@@ -411,10 +413,34 @@ function scanContours(cv, bin, W, H, minA, found) {
     } else if (n === 4 && extent > 0.4 && extent < 0.62 && solidity > 0.9) type = 'diamond';
     else if (n >= 6 && extent > 0.7 && extent < 0.84 && solidity > 0.95) type = 'ellipse';   // 타원 면적비 ≈ π/4
     else if (n >= 3 && n <= 10 && solidity > 0.9 && extent > 0.35) type = 'poly';
+    else { const e = ellipseFit(cv, c); if (e) { type = 'ellipse'; box = e; } }   // 점선·글머리표가 붙어 윤곽이 삐져나온 원
     c.delete();
     if (type) found.push({ type, x: box.x, y: box.y, w: box.width, h: box.height, radius, pts, area });
   }
   cs.delete(); hier.delete();
+}
+
+// 윤곽 점 대부분이 한 타원 위에 있고 둘레를 고루 덮으면 그 타원의 상자 (붙어 나온 선 부분은 무시)
+function ellipseFit(cv, c) {
+  const d = c.data32S, n = d.length / 2;
+  if (n < 40) return null;
+  const fitOn = pts => { const m = cv.matFromArray(pts.length / 2, 1, cv.CV_32SC2, pts); const r = cv.fitEllipse(m); m.delete(); return r; };
+  let r = fitOn(Array.from(d)), inl = null;
+  for (let k = 0; k < 2; k++) {   // 붙은 선에 끌린 첫 맞춤을, 타원에 가까운 점만으로 다시 맞춤
+    const a = r.size.width / 2, b = r.size.height / 2, t = -r.angle * Math.PI / 180, co = Math.cos(t), si = Math.sin(t);
+    if (!(a >= 15 && b >= 15) || Math.max(a, b) > Math.min(a, b) * 3) return null;   // 작은 것은 글자 덩어리 윤곽일 때가 많음
+    const tol = Math.max(0.06, 3 / Math.min(a, b)), bins = new Set(), pts = [];
+    for (let i = 0; i < n; i++) {
+      const x = d[i * 2] - r.center.x, y = d[i * 2 + 1] - r.center.y, u = x * co - y * si, v = x * si + y * co;
+      if (Math.abs(Math.hypot(u / a, v / b) - 1) < tol) { pts.push(d[i * 2], d[i * 2 + 1]); bins.add(Math.floor((Math.atan2(v / b, u / a) + Math.PI) / (Math.PI / 18))); }
+    }
+    inl = { frac: pts.length / 2 / n, bins: bins.size };
+    if (pts.length < 20) return null;
+    if (k === 0) r = fitOn(pts);
+  }
+  if (inl.frac < 0.6 || inl.bins < 32) return null;   // 36칸 중 32칸 이상 = 거의 온 둘레
+  const rad = r.angle * Math.PI / 180, hw = Math.hypot(r.size.width / 2 * Math.cos(rad), r.size.height / 2 * Math.sin(rad)), hh = Math.hypot(r.size.width / 2 * Math.sin(rad), r.size.height / 2 * Math.cos(rad));
+  return { x: Math.round(r.center.x - hw), y: Math.round(r.center.y - hh), width: Math.round(hw * 2), height: Math.round(hh * 2) };
 }
 
 // 윤곽 점들이 가로·세로 네 변 위에 대부분 놓이면 그 사각형을 돌려줌 (삐져나온 화살표 부분은 무시)
@@ -642,7 +668,8 @@ function findStrokes(cv, clean, shapes, bg, wantPics) {
           }
           if (bd > 40) cols.push(best);
         }
-        lines.push({ x1: sg.x1 + x, y1: sg.y1 + y, x2: sg.x2 + x, y2: sg.y2 + y, w: sg.w, a1: sg.a1, a2: sg.a2, color: medianColor(cols) || [0, 0, 0] });
+        lines.push({ x1: sg.x1 + x, y1: sg.y1 + y, x2: sg.x2 + x, y2: sg.y2 + y, w: sg.w, a1: sg.a1, a2: sg.a2, dash: sg.dash, color: medianColor(cols) || [0, 0, 0],
+          dots: (sg.dots || []).map(d => ({ x: d.x + x, y: d.y + y, r: d.r })) });
       }
     } else if (wantPics && !(ink / Math.max(w, h) < 3 && shapes.some(s =>
       contains({ x: s.x - 6, y: s.y - 6, w: s.w + 12, h: s.h + 12 }, { x, y, w, h }) &&
@@ -739,6 +766,32 @@ function strokeSegments(cv, sub, ink) {
   for (const m of merged) {
     if (keep.some(k => near([m.x1, m.y1], k) && near([m.x2, m.y2], k))) continue;
     keep.push(m);
+  }
+  // 점선인지: 화살촉 자리를 뺀 선 위를 1px씩 따라가며 잉크 유무를 봄 → 끊긴 칸이 고르게 반복되면 점선
+  // 점선 끝의 '화살촉'은 실제로는 둥근 점(글머리표)이므로 점 도형으로 바꿈
+  for (const m of keep) {
+    const L = len(m), ux = (m.x2 - m.x1) / L, uy = (m.y2 - m.y1) / L, nx = -uy, ny = ux;
+    const s0 = m.h1 ? m.h1.len * 1.5 : 0, s1 = L - (m.h2 ? m.h2.len * 1.5 : 0), on = [], ws = [], R = Math.ceil(m.w / 2) + 1;
+    for (let t = s0; t <= s1; t++) {
+      const cx = m.x1 + ux * t, cy = m.y1 + uy * t;
+      let a = -1, b = -1;
+      for (let o = -R; o <= R; o++) if (at(cx + nx * o, cy + ny * o)) { if (a < 0) a = o; b = o; }
+      on.push(a >= 0); if (a >= 0) ws.push(b - a + 1);
+    }
+    let offRuns = 0, onRuns = 0, off = 0;
+    on.forEach((v, i) => { if (!v) { off++; if (i === 0 || on[i - 1]) offRuns++; } else if (i === 0 || !on[i - 1]) onRuns++; });
+    if (on.length < 20 || offRuns < 3 || off / on.length < 0.2) continue;
+    m.w = median(ws);
+    m.dash = (on.length - off) / onRuns <= m.w * 2.5 ? 'sysDot' : 'dash';
+    m.dots = [];
+    for (const [hd, end] of [[m.h1, 0], [m.h2, 1]]) {
+      if (!hd) continue;
+      const sx = end ? ux : -ux, sy = end ? uy : -uy, tx = end ? m.x2 : m.x1, ty = end ? m.y2 : m.y1;
+      const cx = tx - sx * hd.half, cy = ty - sy * hd.half;
+      m.dots.push({ x: cx, y: cy, r: hd.half });
+      if (end) { m.x2 = cx - sx * hd.half; m.y2 = cy - sy * hd.half; } else { m.x1 = cx - sx * hd.half; m.y1 = cy - sy * hd.half; }
+    }
+    m.a1 = m.a2 = false;
   }
   // 이 선들이 잉크를 대부분 덮는지 확인 (아니면 그림으로 처리)
   const cover = cv.Mat.zeros(h, w, cv.CV_8UC1);
@@ -876,7 +929,9 @@ function render(m, g, font) {
   }
   for (const l of m.lines) {
     g.strokeStyle = g.fillStyle = '#' + hex(l.color); g.lineWidth = l.w; g.lineCap = 'butt';
+    g.setLineDash(l.dash === 'sysDot' ? [l.w, l.w] : l.dash ? [l.w * 3, l.w * 2] : []);
     g.beginPath(); g.moveTo(l.x1, l.y1); g.lineTo(l.x2, l.y2); g.stroke();
+    g.setLineDash([]);
     for (const [on, tx, ty, fx, fy] of [[l.a1, l.x1, l.y1, l.x2, l.y2], [l.a2, l.x2, l.y2, l.x1, l.y1]]) {
       if (!on) continue;
       const L = Math.hypot(tx - fx, ty - fy), ux = (tx - fx) / L, uy = (ty - fy) / L, s = Math.max(6, l.w * 3);
@@ -944,7 +999,7 @@ async function savePptx(m) {
     if (x2 < x1 || (x2 === x1 && y2 < y1)) [x1, y1, x2, y2, a1, a2] = [x2, y2, x1, y1, a2, a1];
     sl.addShape(pptx.ShapeType.line, {
       x: X(x1), y: Y(Math.min(y1, y2)), w: D(x2 - x1), h: D(Math.abs(y2 - y1)), flipV: y2 < y1,
-      line: { color: hex(l.color), width: PT(l.w), beginArrowType: a1 ? 'triangle' : undefined, endArrowType: a2 ? 'triangle' : undefined },
+      line: { color: hex(l.color), width: PT(l.w), dashType: l.dash || 'solid', beginArrowType: a1 ? 'triangle' : undefined, endArrowType: a2 ? 'triangle' : undefined },
     });
   }
   for (const t of m.texts) {
@@ -996,6 +1051,8 @@ async function run(blob, name) {
     circleBands(clean, shapes);
     $('status').textContent = '선·화살표 찾는 중…';
     const { lines, pics } = findStrokes(cv, clean, shapes, bg, $('pics').checked);
+    for (const l of lines) for (const d of l.dots)   // 점선 끝 둥근 점
+      shapes.push({ type: 'ellipse', x: d.x - d.r, y: d.y - d.r, w: d.r * 2, h: d.r * 2, fill: px(img, d.x, d.y), line: null, bw: 0, radius: 0 });
     // 띠까지 찾은 원은 원+띠로 다 설명됨: 그 안에 남는 것은 테두리 위치 오차라 버림
     for (const s of shapes.filter(s => s.banded)) {
       const zone = { x: s.x - 4, y: s.y - 4, w: s.w + 8, h: s.h + 8 };
