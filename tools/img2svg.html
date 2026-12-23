@@ -89,6 +89,73 @@ function options() {
   return o;
 }
 
+// 아이콘·로고용 전처리: 반투명 가장자리는 불투명/투명 둘 중 하나로(외곽이 울퉁불퉁해지지 않게),
+// 색이 몇 개뿐인 그림이면 가장자리의 섞인 색을 주요 색으로 맞춤(섞인 색이 가는 테두리 띠로 남지 않게).
+function flatten(px, w, h) {
+  const n = px.length / 4, cnt = new Uint32Array(4096), sum = new Float64Array(4096 * 3);
+  let opaque = 0, inner = 0;
+  for (let i = 0; i < n; i++) {
+    const j = i * 4;
+    if (px[j + 3] < 128) { px[j] = px[j + 1] = px[j + 2] = px[j + 3] = 0; continue; }
+    px[j + 3] = 255; opaque++;
+  }
+  // 주요 색 = 주변 8칸이 모두 같은 색인 '속' 픽셀에 나오는 색 (섞인 가장자리 색은 속이 없음 — 작은 글자 색은 남음)
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const j = (y * w + x) * 4;
+    if (!px[j + 3]) continue;
+    let flat = true;
+    for (let dy = -1; dy <= 1 && flat; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const k = j + (dy * w + dx) * 4;
+      if (!px[k + 3] || Math.abs(px[k] - px[j]) > 8 || Math.abs(px[k + 1] - px[j + 1]) > 8 || Math.abs(px[k + 2] - px[j + 2]) > 8) { flat = false; break; }
+    }
+    if (!flat) continue;
+    const b = (px[j] >> 4) << 8 | (px[j + 1] >> 4) << 4 | px[j + 2] >> 4;
+    cnt[b]++; sum[b * 3] += px[j]; sum[b * 3 + 1] += px[j + 1]; sum[b * 3 + 2] += px[j + 2]; inner++;
+  }
+  const big = [...cnt.keys()].filter(b => cnt[b] >= Math.max(12, inner * 0.0003)).sort((a, b) => cnt[b] - cnt[a]);
+  const pal = [];
+  for (const b of big) {
+    const c = [sum[b * 3] / cnt[b], sum[b * 3 + 1] / cnt[b], sum[b * 3 + 2] / cnt[b]];
+    if (!pal.some(p => (p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 + (p[2] - c[2]) ** 2 < 20 ** 2)) pal.push(c);
+  }
+  // shortcut: 평평한 색 몇 개로 된 그림일 때만 맞춤 — 그라데이션·사진은 색이 많아 그대로 둠
+  if (!opaque || !pal.length || pal.length > 48 || inner < opaque * 0.5) return;
+  // 주요 색에 가까운 픽셀은 그 색으로
+  const pid = new Int16Array(n).fill(-1), memo = new Map();
+  for (let i = 0; i < n; i++) {
+    const j = i * 4;
+    if (!px[j + 3]) continue;
+    const key = px[j] << 16 | px[j + 1] << 8 | px[j + 2];
+    let m = memo.get(key);
+    if (m === undefined) {
+      let best = 20 ** 2; m = -1;
+      pal.forEach((q, k) => { const d = (q[0] - px[j]) ** 2 + (q[1] - px[j + 1]) ** 2 + (q[2] - px[j + 2]) ** 2; if (d < best) { best = d; m = k; } });
+      memo.set(key, m);
+    }
+    pid[i] = m;
+  }
+  // 나머지는 '바로 옆 두 주요 색이 섞인 색'일 때만 더 가까운 쪽으로 — 아니면(작은 글자의 고유한 색 등) 그대로 둠
+  const R = 3, out = px.slice();
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, j = i * 4;
+    if (!px[j + 3]) continue;
+    if (pid[i] >= 0) { const q = pal[pid[i]]; out[j] = q[0]; out[j + 1] = q[1]; out[j + 2] = q[2]; continue; }
+    const near = new Set();
+    for (let yy = Math.max(0, y - R); yy <= Math.min(h - 1, y + R); yy++) for (let xx = Math.max(0, x - R); xx <= Math.min(w - 1, x + R); xx++) if (pid[yy * w + xx] >= 0) near.add(pid[yy * w + xx]);
+    const ks = [...near], c = [px[j], px[j + 1], px[j + 2]];
+    let best = 16 ** 2, pick = null;
+    for (let a = 0; a < ks.length; a++) for (let b = a + 1; b < ks.length; b++) {
+      const A = pal[ks[a]], B = pal[ks[b]], AB = [B[0] - A[0], B[1] - A[1], B[2] - A[2]];
+      const L = AB[0] ** 2 + AB[1] ** 2 + AB[2] ** 2 || 1;
+      const t = Math.max(0, Math.min(1, ((c[0] - A[0]) * AB[0] + (c[1] - A[1]) * AB[1] + (c[2] - A[2]) * AB[2]) / L));
+      const d = (A[0] + t * AB[0] - c[0]) ** 2 + (A[1] + t * AB[1] - c[1]) ** 2 + (A[2] + t * AB[2] - c[2]) ** 2;
+      if (d < best) { best = d; pick = t < 0.5 ? A : B; }
+    }
+    if (pick) { out[j] = pick[0]; out[j + 1] = pick[1]; out[j + 2] = pick[2]; }
+  }
+  px.set(out);
+}
+
 async function convert() {
   if (!src) return;
   $('status').textContent = '변환 중… (처음엔 엔진 0.7MB를 받습니다)';
@@ -96,8 +163,9 @@ async function convert() {
   try {
     const vt = await loadVTracer(), c = src.canvas;
     const t0 = performance.now();
-    const px = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
-    svg = vt.vectorize_rgba(new Uint8Array(px.buffer.slice(0)), c.width, c.height, options());
+    const px = new Uint8Array(c.getContext('2d').getImageData(0, 0, c.width, c.height).data.buffer);
+    if ($('kind').value === 'color') flatten(px, c.width, c.height);
+    svg = vt.vectorize_rgba(px, c.width, c.height, options());
     // 좌표는 변환한 크기 그대로 두고(viewBox), 보이는 크기는 원본과 같게
     svg = svg.replace(/<svg([^>]*?)>/, (m, a) => `<svg${a.replace(/\s(viewBox|width|height)="[^"]*"/g, '')} viewBox="0 0 ${c.width} ${c.height}" width="${src.ow}" height="${src.oh}">`);
     const paths = (svg.match(/<path/g) || []).length, kb = new Blob([svg]).size / 1024;
