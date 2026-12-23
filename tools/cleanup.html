@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>사진 클린업 (지우개) | UTIL</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../lib/ort/ort.wasm.min.js"></script>
+<style>
+  main { max-width: 1100px; }
+  .stage { position: relative; margin-top: 12px; display: inline-block; max-width: 100%; line-height: 0; }
+  .stage canvas { max-width: 100%; height: auto; display: block; }
+  #mask { position: absolute; left: 0; top: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; opacity: .55; }
+  .stage.busy #mask { cursor: progress; }
+  .tools2 { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 12px 0; }
+  .tools2 button { padding: 8px 14px; border-radius: 6px; border: 1px solid #bbb; background: #fff; }
+  .tools2 button:disabled { opacity: .45; cursor: default; }
+  .tools2 #dl { background: #2b3a55; color: #fff; border-color: #2b3a55; }
+  .tools2 input[type=range] { width: 140px; }
+</style>
+</head>
+<body>
+<header><a href="../">← UTIL</a><h1>사진 클린업 (지우개)</h1></header>
+<main>
+  <p class="note">🔒 사진은 서버로 전송되지 않고 내 브라우저 안에서만 처리됩니다. 지우고 싶은 사람·물건·글자를 붓으로 칠하면 주변 배경으로 자연스럽게 채웁니다.</p>
+
+  <label id="drop" class="drop">
+    <input type="file" id="file" accept="image/*" hidden>
+    사진을 끌어다 놓거나 <b>클릭해서 선택</b> · 또는 <b>Ctrl+V</b>로 붙여넣기
+  </label>
+
+  <div id="editor" hidden>
+    <div class="tools2">
+      <label>붓 크기 <input type="range" id="brush" min="5" max="150" value="40"></label>
+      <button id="undo" disabled>↶ 되돌리기</button>
+      <button id="redo" disabled>↷ 다시</button>
+      <button id="hold" title="누르고 있는 동안 원본을 보여 줍니다">원본 보기 (누르고 있기)</button>
+      <button id="dl">다운로드</button>
+      <span id="status"></span>
+    </div>
+    <div class="stage" id="stage">
+      <canvas id="view"></canvas>
+      <canvas id="mask"></canvas>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const MAX_SIDE = 4096;   // 이보다 큰 사진은 줄여서 처리 (휴대폰 메모리)
+let session = null, name = 'photo', type = 'image/png', orig = null, history = [], future = [], busy = false;
+const view = $('view'), mask = $('mask'), vg = view.getContext('2d'), mg = mask.getContext('2d');
+
+function loadModel() {
+  if (!session) {
+    ort.env.wasm.wasmPaths = new URL('../lib/ort/', location.href).href;
+    ort.env.wasm.numThreads = 1;   // GitHub Pages는 교차 출처 격리(COOP/COEP)가 없어 멀티스레드 불가
+    session = ort.InferenceSession.create(new URL('../lib/migan/migan_pipeline_v2.onnx', location.href).href, { executionProviders: ['wasm'] });
+  }
+  return session;
+}
+
+async function load(blob, fname) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const k = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+    view.width = mask.width = Math.round(bmp.width * k); view.height = mask.height = Math.round(bmp.height * k);
+    vg.drawImage(bmp, 0, 0, view.width, view.height);
+    orig = vg.getImageData(0, 0, view.width, view.height);
+    history = []; future = []; updateButtons();
+    name = (fname || 'photo').replace(/\.[^.]+$/, '');
+    type = blob.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
+    $('editor').hidden = false;
+    status('지울 부분을 붓으로 칠하세요' + (k < 1 ? ` (긴 변 ${MAX_SIDE}px로 줄였습니다)` : ''));
+    loadModel().catch(e => status('모델을 불러오지 못했습니다: ' + e.message));   // 칠하는 동안 미리 받음
+  } catch (e) { status('사진을 읽지 못했습니다: ' + e.message); }
+}
+const status = t => $('status').textContent = t;
+const updateButtons = () => { $('undo').disabled = !history.length || busy; $('redo').disabled = !future.length || busy; };
+
+// ---------- 붓 ----------
+let drawing = false, last = null, painted = false, path = [];
+const toImg = e => { const r = mask.getBoundingClientRect(); return [(e.clientX - r.left) * mask.width / r.width, (e.clientY - r.top) * mask.height / r.height]; };
+const brushPx = () => +$('brush').value * mask.width / mask.getBoundingClientRect().width;   // 붓 크기는 화면 기준
+function stroke(p) {
+  mg.strokeStyle = mg.fillStyle = '#ff2d78'; mg.lineCap = mg.lineJoin = 'round'; mg.lineWidth = brushPx();
+  mg.beginPath();
+  if (last) { mg.moveTo(...last); mg.lineTo(...p); mg.stroke(); }
+  else { mg.arc(p[0], p[1], mg.lineWidth / 2, 0, Math.PI * 2); mg.fill(); }
+  last = p; painted = true; path.push(p);
+}
+// 아이폰처럼 물체를 동그라미로 둘러 그리면(끝이 시작점 근처로 돌아오면) 안쪽까지 칠함
+function fillLoop() {
+  if (path.length < 8) return;
+  const [a, b] = [path[0], path[path.length - 1]];
+  let len = 0; for (let i = 1; i < path.length; i++) len += Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]);
+  if (Math.hypot(a[0] - b[0], a[1] - b[1]) > Math.max(brushPx() * 1.5, len * 0.15)) return;
+  mg.beginPath(); path.forEach((p, i) => i ? mg.lineTo(...p) : mg.moveTo(...p)); mg.closePath(); mg.fill();
+}
+mask.addEventListener('pointerdown', e => { if (busy) return; drawing = true; last = null; path = []; mask.setPointerCapture(e.pointerId); stroke(toImg(e)); });
+mask.addEventListener('pointermove', e => { if (drawing) stroke(toImg(e)); });
+const end = () => { if (!drawing) return; drawing = false; last = null; fillLoop(); if (painted) clean(); };
+mask.addEventListener('pointerup', end);
+mask.addEventListener('pointercancel', end);
+
+// ---------- 지우기 ----------
+async function clean() {
+  busy = true; painted = false; $('stage').classList.add('busy'); updateButtons();
+  status('지우는 중… (처음엔 모델 28MB를 받습니다)');
+  try {
+    const s = await loadModel();
+    const W = view.width, H = view.height, n = W * H;
+    const px = vg.getImageData(0, 0, W, H), m = mg.getImageData(0, 0, W, H).data;
+    const img = new Uint8Array(3 * n), msk = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      img[i] = px.data[i * 4]; img[n + i] = px.data[i * 4 + 1]; img[2 * n + i] = px.data[i * 4 + 2];
+      msk[i] = m[i * 4 + 3] > 0 ? 0 : 255;   // 모델 약속: 0 = 지울 곳, 255 = 남길 곳
+    }
+    const t0 = performance.now();
+    const out = (await s.run({ image: new ort.Tensor('uint8', img, [1, 3, H, W]), mask: new ort.Tensor('uint8', msk, [1, 1, H, W]) })).result.data;
+    history.push(px); future = [];
+    const res = vg.createImageData(W, H);
+    for (let i = 0; i < n; i++) { res.data[i * 4] = out[i]; res.data[i * 4 + 1] = out[n + i]; res.data[i * 4 + 2] = out[2 * n + i]; res.data[i * 4 + 3] = 255; }
+    vg.putImageData(res, 0, 0);
+    status(`완료 (${((performance.now() - t0) / 1000).toFixed(1)}초) — 더 지울 곳을 칠하거나 다운로드하세요`);
+  } catch (e) {
+    console.error(e);
+    status('오류: ' + (e?.message || e));
+  }
+  mg.clearRect(0, 0, mask.width, mask.height);
+  busy = false; $('stage').classList.remove('busy'); updateButtons();
+}
+
+// ---------- 되돌리기·비교·저장 ----------
+$('undo').onclick = () => { if (!history.length) return; future.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(history.pop(), 0, 0); updateButtons(); };
+$('redo').onclick = () => { if (!future.length) return; history.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(future.pop(), 0, 0); updateButtons(); };
+let held = null;
+const showOrig = () => { if (busy || !orig || held) return; held = vg.getImageData(0, 0, view.width, view.height); vg.putImageData(orig, 0, 0); };
+const hideOrig = () => { if (held) { vg.putImageData(held, 0, 0); held = null; } };
+$('hold').addEventListener('pointerdown', showOrig);
+['pointerup', 'pointerleave', 'pointercancel'].forEach(t => $('hold').addEventListener(t, hideOrig));
+$('dl').onclick = () => view.toBlob(b => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(b); a.download = name + '_클린업.' + (type === 'image/jpeg' ? 'jpg' : 'png'); a.click();
+}, type, 0.95);
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); (e.shiftKey ? $('redo') : $('undo')).click(); }
+});
+
+// ---------- 사진 넣기: 파일·끌어놓기·붙여넣기 ----------
+$('file').onchange = e => { const f = e.target.files[0]; if (f) load(f, f.name); e.target.value = ''; };
+const drop = $('drop');
+['dragover', 'dragenter'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('on'); }));
+['dragleave', 'drop'].forEach(t => drop.addEventListener(t, () => drop.classList.remove('on')));
+drop.addEventListener('drop', e => { e.preventDefault(); const f = [...e.dataTransfer.files].find(f => f.type.startsWith('image/')); if (f) load(f, f.name); });
+document.addEventListener('paste', e => {
+  const it = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith('image/'));
+  if (!it) return;
+  e.preventDefault();
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  load(it.getAsFile(), `붙여넣기_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`);
+});
+</script>
+</body>
+</html>
