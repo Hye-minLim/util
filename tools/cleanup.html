@@ -15,6 +15,7 @@
   .tools2 { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 12px 0; }
   .tools2 button { padding: 8px 14px; border-radius: 6px; border: 1px solid #bbb; background: #fff; }
   .tools2 button:disabled { opacity: .45; cursor: default; }
+  .tools2 .go:not(:disabled) { background: #ff2d78; color: #fff; border-color: #ff2d78; }
   .tools2 #dl { background: #2b3a55; color: #fff; border-color: #2b3a55; }
   .tools2 input[type=range] { width: 140px; }
   .seg button { border-radius: 0; }
@@ -38,6 +39,7 @@
     <div class="tools2">
       <span class="seg"><button id="mBrush" class="on">🖌 붓으로 칠하기</button><button id="mTap">👆 눌러서 선택</button></span>
       <label id="brushBox">붓 크기 <input type="range" id="brush" min="5" max="150" value="40"></label>
+      <span id="tapBox" hidden><button id="erase" class="go" disabled>✓ 선택한 것 지우기</button> <button id="unsel" disabled>선택 취소</button></span>
       <button id="undo" disabled>↶ 되돌리기</button>
       <button id="redo" disabled>↷ 다시</button>
       <button id="hold" title="누르고 있는 동안 원본을 보여 줍니다">원본 보기 (누르고 있기)</button>
@@ -73,7 +75,7 @@ async function load(blob, fname) {
     view.width = mask.width = Math.round(bmp.width * k); view.height = mask.height = Math.round(bmp.height * k);
     vg.drawImage(bmp, 0, 0, view.width, view.height);
     orig = vg.getImageData(0, 0, view.width, view.height);
-    history = []; future = []; ver++; updateButtons();
+    history = []; future = []; sel = []; ver++; updateButtons();
     name = (fname || 'photo').replace(/\.[^.]+$/, '');
     type = blob.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
     $('editor').hidden = false;
@@ -83,7 +85,7 @@ async function load(blob, fname) {
   } catch (e) { status('사진을 읽지 못했습니다: ' + e.message); }
 }
 const status = t => $('status').textContent = t;
-const updateButtons = () => { $('undo').disabled = !history.length || busy; $('redo').disabled = !future.length || busy; };
+const updateButtons = () => { $('erase').disabled = $('unsel').disabled = !sel.length || busy; $('undo').disabled = !(history.length || sel.length) || busy; $('redo').disabled = !future.length || busy; };
 
 // ---------- 붓 ----------
 let drawing = false, last = null, painted = false, path = [];
@@ -134,22 +136,25 @@ async function clean() {
     console.error(e);
     status('오류: ' + (e?.message || e));
   }
-  mg.clearRect(0, 0, mask.width, mask.height);
+  mg.clearRect(0, 0, mask.width, mask.height); sel = [];
   busy = false; $('stage').classList.remove('busy'); updateButtons();
   if (tapMode) encode();   // 다음 누르기를 빠르게: 바뀐 사진을 미리 분석
 }
 
 // ---------- 눌러서 선택: SlimSAM(Segment Anything 경량판)으로 누른 물체의 윤곽을 찾아 붓 자국처럼 칠함 ----------
-let tapMode = false, sam = null, embed = null;
+let tapMode = false, sam = null, embed = null, sel = [];   // sel: 물체를 하나 고를 때마다 그 전 마스크를 쌓음 (하나씩 되돌리기용)
 function setMode(t) {
   tapMode = t; $('mBrush').classList.toggle('on', !t); $('mTap').classList.toggle('on', t);
-  $('brushBox').hidden = t; $('stage').classList.toggle('tap', t);
+  $('brushBox').hidden = t; $('tapBox').hidden = !t; $('stage').classList.toggle('tap', t);
   if (busy) return;
-  status(t ? '지울 물체를 누르세요' : '지울 부분을 붓으로 칠하세요');
+  status(t ? (sel.length ? selMsg() : '지울 물체를 누르세요 (여러 개 고른 뒤 한꺼번에 지울 수 있습니다)') : '지울 부분을 붓으로 칠하세요');
   if (t && orig) encode();
 }
 $('mBrush').onclick = () => setMode(false);
 $('mTap').onclick = () => setMode(true);
+const selMsg = () => `물체 ${sel.length}개 선택됨 — 더 누르거나 [선택한 것 지우기] (Enter)`;
+$('erase').onclick = () => { if (sel.length && !busy) clean(); };
+$('unsel').onclick = () => { if (busy) return; mg.clearRect(0, 0, mask.width, mask.height); sel = []; updateButtons(); status('지울 물체를 누르세요'); };
 function loadSam() {
   if (!sam) {
     const u = f => new URL('../lib/slimsam/' + f, location.href).href, o = { executionProviders: ['wasm'] };
@@ -195,6 +200,7 @@ async function pick([x, y]) {
     }
     if (found) {
       g.putImageData(im, 0, 0);
+      sel.push(mg.getImageData(0, 0, mask.width, mask.height));
       const W = mask.width, H = mask.height, d = Math.max(2, Math.round(Math.max(W, H) / 400));   // 테두리까지 지우도록 조금 넓힘
       mg.imageSmoothingEnabled = true;
       for (let a = 0; a < 16; a++) mg.drawImage(c, d * Math.cos(a * Math.PI / 8), d * Math.sin(a * Math.PI / 8), W, H);
@@ -204,11 +210,14 @@ async function pick([x, y]) {
     status('오류: ' + (err?.message || err));
   }
   busy = false; $('stage').classList.remove('busy'); updateButtons();
-  if (found) clean();
+  if (found) status(selMsg());
 }
 
 // ---------- 되돌리기·비교·저장 ----------
-$('undo').onclick = () => { if (!history.length || busy) return; ver++; future.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(history.pop(), 0, 0); updateButtons(); };
+$('undo').onclick = () => {
+  if (busy) return;
+  if (sel.length) { mg.putImageData(sel.pop(), 0, 0); updateButtons(); status(sel.length ? selMsg() : '지울 물체를 누르세요'); return; }   // 지우기 전이면 마지막 선택부터 취소
+  if (!history.length) return; ver++; future.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(history.pop(), 0, 0); updateButtons(); };
 $('redo').onclick = () => { if (!future.length || busy) return; ver++; history.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(future.pop(), 0, 0); updateButtons(); };
 let held = null;
 const showOrig = () => { if (busy || !orig || held) return; held = vg.getImageData(0, 0, view.width, view.height); vg.putImageData(orig, 0, 0); };
@@ -220,6 +229,7 @@ $('dl').onclick = () => view.toBlob(b => {
   a.href = URL.createObjectURL(b); a.download = name + '_클린업.' + (type === 'image/jpeg' ? 'jpg' : 'png'); a.click();
 }, type, 0.95);
 document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && sel.length) { e.preventDefault(); $('erase').click(); }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); (e.shiftKey ? $('redo') : $('undo')).click(); }
 });
 
