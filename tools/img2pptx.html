@@ -305,12 +305,13 @@ function findShapes(cv, clean, img, bg) {
   const src = cv.imread(clean), gray = new cv.Mat(), edges = new cv.Mat();
   cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
   cv.Canny(gray, edges, 30, 90);
+  const found = [];
+  scanFrames(cv, edges, W, H, found);   // 넓히기 전의 가는 윤곽선으로
   const k = cv.Mat.ones(3, 3, cv.CV_8U); cv.dilate(edges, edges, k);
   // 바탕과 조금만 달라도 영역으로 잡는 마스크 (연한 회색 상자처럼 경계가 약한 도형용)
   const region = new cv.Mat(H, W, cv.CV_8UC1), rd = region.data, id = img.data;
   for (let i = 0, j = 0; i < W * H; i++, j += 4) rd[i] = Math.hypot(id[j] - bg[0], id[j + 1] - bg[1], id[j + 2] - bg[2]) > 12 ? 255 : 0;
   cv.morphologyEx(region, region, cv.MORPH_OPEN, k);
-  const found = [];
   for (const bin of [edges, region]) scanContours(cv, bin, W, H, minA, found);
   [src, gray, edges, region, k].forEach(m => m.delete());
 
@@ -324,8 +325,57 @@ function findShapes(cv, clean, img, bg) {
   };
   for (const s of found) if (!keep.some(k => iou(k, s) > 0.75)) keep.push(s);
   for (const s of keep) styleShape(img, s);
+  // 틀 상자의 안 보이는 변 쪽에 다른 도형이 붙어 있으면 그 뒤로 들어가 있는 것: 그 도형 가운데까지 늘림
+  for (const f of keep.filter(s => s.frame)) {
+    const by = o => o !== f && Math.min(o.y + o.h, f.y + f.h) - Math.max(o.y, f.y) > f.h * 0.5;
+    const l = !f.frame.left && keep.find(o => by(o) && o.x + o.w >= f.x - 40 && o.x + o.w <= f.x + 10 && o.x < f.x);
+    if (l) { const nx = l.x + l.w / 2; f.w += f.x - nx; f.x = nx; }
+    const r = !f.frame.right && keep.find(o => by(o) && o.x >= f.x + f.w - 10 && o.x <= f.x + f.w + 40);
+    if (r) f.w = r.x + r.w / 2 - f.x;
+  }
+  for (const s of keep) s.shadow = findShadow(img, s, bg);
+  // 그림자 자리에 잡힌 회색 도형은 그림자 자체이므로 버림
+  for (const sh of keep.filter(s => s.shadow)) {
+    const y0 = sh.y + sh.h - 6, y1 = sh.y + sh.h + sh.shadow.d + 10;
+    for (let i = keep.length - 1; i >= 0; i--) {
+      const o = keep[i], c = o.fill, ov = Math.min(o.x + o.w, sh.x + sh.w + sh.shadow.r) - Math.max(o.x, sh.x);
+      if (o !== sh && !o.line && Math.max(...c) - Math.min(...c) <= 25 && o.y + o.h / 2 >= y0 && o.y + o.h <= y1 && ov > o.w * 0.5) keep.splice(i, 1);
+    }
+  }
   // 채움색이 주변과 같고 테두리도 없으면 보이지 않는 가짜 도형(글자 덩어리 윤곽 등)
   return keep.filter(s => s.line || dist(s.fill, s.outside) >= 10);
+}
+
+// 큰 틀 상자: 안에 든 도형이 테두리에 닿으면 윤곽이 한 덩어리가 되어 못 찾으므로,
+// 긴 가로선 두 개(위·아래 변) + 그 두 선 끝에 맞닿은 세로 변 하나로 찾음 (다른 쪽 변은 가려져 있어도 됨)
+function scanFrames(cv, edges, W, H, found) {
+  const hl = new cv.Mat();
+  cv.HoughLinesP(edges, hl, 1, Math.PI / 180, 60, 40, 8);
+  const hs = [], vs = [];
+  for (let i = 0; i < hl.rows; i++) {
+    const [x1, y1, x2, y2] = hl.data32S.slice(i * 4, i * 4 + 4);
+    if (Math.abs(y2 - y1) <= 1) hs.push({ y: (y1 + y2) / 2, a: Math.min(x1, x2), b: Math.max(x1, x2) });
+    else if (Math.abs(x2 - x1) <= 1) vs.push({ x: (x1 + x2) / 2, a: Math.min(y1, y2), b: Math.max(y1, y2) });
+  }
+  hl.delete();
+  // 같은 높이(±1)에서 끊긴 조각 잇기 (틈 40px까지: 안의 도형이 선을 가린 곳)
+  const join = (arr, k) => {
+    arr.sort((p, q) => p[k] - q[k] || p.a - q.a);
+    const out = [];
+    for (const l of arr) {
+      const m = out.find(o => Math.abs(o[k] - l[k]) <= 1 && l.a <= o.b + 40 && o.a <= l.b + 40);
+      if (m) { m.a = Math.min(m.a, l.a); m.b = Math.max(m.b, l.b); } else out.push({ ...l });
+    }
+    return out;
+  };
+  const H2 = join(hs, 'y').filter(l => l.b - l.a >= W * 0.25), V2 = join(vs, 'x');
+  for (const t of H2) for (const b of H2) {
+    const h = b.y - t.y, L = Math.max(t.a, b.a), R = Math.min(t.b, b.b);
+    if (h < 40 || R - L < 0.8 * Math.min(t.b - t.a, b.b - b.a)) continue;
+    const has = x => V2.some(v => Math.abs(v.x - x) <= 4 && Math.abs(v.a - t.y) <= 6 && Math.abs(v.b - b.y) <= 6);
+    const hl = has(L), hr = has(R);
+    if (hl || hr) found.push({ type: 'rect', frame: { left: hl, right: hr }, x: L, y: t.y, w: R - L, h, radius: 0, pts: [], area: (R - L) * h });
+  }
 }
 
 function scanContours(cv, bin, W, H, minA, found) {
@@ -349,9 +399,14 @@ function scanContours(cv, bin, W, H, minA, found) {
     const fit = extent >= 0.93 ? r : fitRect(c.data32S, r);   // 화살표가 닿아 윤곽이 삐져나온 사각형도 잡음
     if (fit) {
       type = 'rect'; box = fit;
-      // 모서리가 둥근지: 꼭짓점에서 대각선으로 들어가며 처음 도형 안에 드는 거리
-      let t = 0;
-      while (t < Math.min(box.width, box.height) / 2 && cv.pointPolygonTest(c, new cv.Point(box.x + 1 + t, box.y + 1 + t), false) < 0) t++;
+      // 모서리가 둥근지: 네 꼭짓점에서 대각선으로 들어가며 처음 도형 안에 드는 거리의 중간값 (한 모서리만 접힌 상자에 안 끌려가게)
+      const ts = [[0, 0, 1, 1], [1, 0, -1, 1], [0, 1, 1, -1], [1, 1, -1, -1]].map(([fx, fy, dx, dy]) => {
+        const x0 = box.x + fx * (box.width - 1) + dx, y0 = box.y + fy * (box.height - 1) + dy;
+        let t = 0;
+        while (t < Math.min(box.width, box.height) / 2 && cv.pointPolygonTest(c, new cv.Point(x0 + dx * t, y0 + dy * t), false) < 0) t++;
+        return t;
+      }).sort((p, q) => p - q);
+      const t = (ts[1] + ts[2]) / 2;
       if (t >= 2) radius = t / (1 - Math.SQRT1_2);
     } else if (n === 4 && extent > 0.4 && extent < 0.62 && solidity > 0.9) type = 'diamond';
     else if (n >= 6 && extent > 0.7 && extent < 0.84 && solidity > 0.95) type = 'ellipse';   // 타원 면적비 ≈ π/4
@@ -491,13 +546,38 @@ function circleBands(clean, shapes) {
   }
 }
 
+// 도형 아래(·오른쪽)의 흐린 그림자: 회색이 점점 밝아지며 바탕으로 돌아가는 띠의 길이와 가장 진한 밝기
+function findShadow(img, s, bg) {
+  const lum = c => (c[0] + c[1] + c[2]) / 3, bl = lum(bg);
+  const run = (x, y, dx, dy) => {
+    let n = 0, lo = 255, hi = 0, prev = 0;
+    for (; n < 80; n++) {
+      const c = px(img, x + dx * n, y + dy * n), L = lum(c);
+      if (Math.max(...c) - Math.min(...c) > 25 || L >= bl - 6 || L < prev - 4) break;   // 회색이고, 바탕보다 어둡고, 점점 밝아지는 동안
+      lo = Math.min(lo, L); hi = Math.max(hi, L); prev = L;
+    }
+    return n >= 4 && hi - lo >= 10 ? { n, lo } : null;   // 밝기가 그대로인 회색은 그림자가 아니라 다른 도형
+  };
+  const fr = [0.3, 0.5, 0.7];
+  const down = fr.map(f => run(s.x + s.w * f, s.y + s.h, 0, 1)).filter(Boolean);
+  if (down.length < 2) return null;
+  const right = fr.map(f => run(s.x + s.w, s.y + s.h * f, 1, 0)).filter(Boolean);
+  return { d: median(down.map(r => r.n)), r: right.length >= 2 ? median(right.map(r => r.n)) : 0, alpha: Math.min(0.8, (bl - Math.min(...down.map(r => r.lo))) / 255 * 1.6) };
+}
+// 그림자 → 흐림 반경·어긋남 (그림자 띠 길이 ≈ 어긋남 + 흐림)
+const shadowOf = s => { const sh = s.shadow, blur = Math.max(sh.d, sh.r) * 0.5; return { blur, dx: Math.max(0, sh.r - blur), dy: Math.max(0, sh.d - blur) }; };
+
 // ---------- 3. 선·화살표, 남는 그림 ----------
 function drawShapes(g, shapes, bg, pad = 0) {
   g.fillStyle = '#' + hex(bg); g.fillRect(0, 0, g.canvas.width, g.canvas.height);
   for (const s of shapes) {
     g.beginPath();
     shapePath(g, s);
-    g.fillStyle = '#' + hex(s.fill); g.fill();
+    g.fillStyle = '#' + hex(s.fill);
+    if (s.shadow) {
+      const o = shadowOf(s);
+      g.save(); g.shadowColor = `rgba(0,0,0,${s.shadow.alpha})`; g.shadowBlur = o.blur; g.shadowOffsetX = o.dx; g.shadowOffsetY = o.dy; g.fill(); g.restore();
+    } else g.fill();
     if (s.line || pad) {
       g.strokeStyle = '#' + hex(s.line || s.fill); g.lineWidth = (s.bw || 0) + pad; g.stroke();
     }
@@ -833,6 +913,10 @@ async function savePptx(m) {
       fill: { color: hex(sh.fill) },
       line: sh.line ? { color: hex(sh.line), width: PT(sh.bw) } : { type: 'none' },
     };
+    if (sh.shadow) {
+      const so = shadowOf(sh);
+      o.shadow = { type: 'outer', color: '000000', opacity: sh.shadow.alpha, blur: PT(so.blur), offset: PT(Math.hypot(so.dx, so.dy)), angle: Math.round(Math.atan2(so.dy, so.dx) * 180 / Math.PI) };
+    }
     if (sh.type === 'ellipse') sl.addShape(pptx.ShapeType.ellipse, o);
     else if (sh.type === 'diamond') sl.addShape(pptx.ShapeType.diamond, o);
     else if (sh.type === 'poly') {
