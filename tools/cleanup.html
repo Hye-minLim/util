@@ -17,12 +17,17 @@
   .tools2 button:disabled { opacity: .45; cursor: default; }
   .tools2 #dl { background: #2b3a55; color: #fff; border-color: #2b3a55; }
   .tools2 input[type=range] { width: 140px; }
+  .seg button { border-radius: 0; }
+  .seg button:first-child { border-radius: 6px 0 0 6px; }
+  .seg button:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+  .seg button.on { background: #ff2d78; color: #fff; border-color: #ff2d78; }
+  .stage.tap #mask { cursor: pointer; }
 </style>
 </head>
 <body>
 <header><a href="../">← UTIL</a><h1>사진 클린업 (지우개)</h1></header>
 <main>
-  <p class="note">🔒 사진은 서버로 전송되지 않고 내 브라우저 안에서만 처리됩니다. 지우고 싶은 사람·물건·글자를 붓으로 칠하면 주변 배경으로 자연스럽게 채웁니다.</p>
+  <p class="note">🔒 사진은 서버로 전송되지 않고 내 브라우저 안에서만 처리됩니다. 지우고 싶은 사람·물건·글자를 붓으로 칠하거나, <b>눌러서 선택</b> 모드에서 물체를 한 번 누르면 주변 배경으로 자연스럽게 채웁니다.</p>
 
   <label id="drop" class="drop">
     <input type="file" id="file" accept="image/*" hidden>
@@ -31,7 +36,8 @@
 
   <div id="editor" hidden>
     <div class="tools2">
-      <label>붓 크기 <input type="range" id="brush" min="5" max="150" value="40"></label>
+      <span class="seg"><button id="mBrush" class="on">🖌 붓으로 칠하기</button><button id="mTap">👆 눌러서 선택</button></span>
+      <label id="brushBox">붓 크기 <input type="range" id="brush" min="5" max="150" value="40"></label>
       <button id="undo" disabled>↶ 되돌리기</button>
       <button id="redo" disabled>↷ 다시</button>
       <button id="hold" title="누르고 있는 동안 원본을 보여 줍니다">원본 보기 (누르고 있기)</button>
@@ -48,13 +54,13 @@
 <script>
 const $ = id => document.getElementById(id);
 const MAX_SIDE = 4096;   // 이보다 큰 사진은 줄여서 처리 (휴대폰 메모리)
-let session = null, name = 'photo', type = 'image/png', orig = null, history = [], future = [], busy = false;
+let session = null, name = 'photo', type = 'image/png', orig = null, history = [], future = [], busy = false, ver = 0;   // ver: 사진이 바뀔 때마다 +1 (물체 선택용 분석 결과 재사용 판단)
 const view = $('view'), mask = $('mask'), vg = view.getContext('2d'), mg = mask.getContext('2d');
 
+ort.env.wasm.wasmPaths = new URL('../lib/ort/', location.href).href;
+ort.env.wasm.numThreads = 1;   // GitHub Pages는 교차 출처 격리(COOP/COEP)가 없어 멀티스레드 불가
 function loadModel() {
   if (!session) {
-    ort.env.wasm.wasmPaths = new URL('../lib/ort/', location.href).href;
-    ort.env.wasm.numThreads = 1;   // GitHub Pages는 교차 출처 격리(COOP/COEP)가 없어 멀티스레드 불가
     session = ort.InferenceSession.create(new URL('../lib/migan/migan_pipeline_v2.onnx', location.href).href, { executionProviders: ['wasm'] });
   }
   return session;
@@ -67,12 +73,13 @@ async function load(blob, fname) {
     view.width = mask.width = Math.round(bmp.width * k); view.height = mask.height = Math.round(bmp.height * k);
     vg.drawImage(bmp, 0, 0, view.width, view.height);
     orig = vg.getImageData(0, 0, view.width, view.height);
-    history = []; future = []; updateButtons();
+    history = []; future = []; ver++; updateButtons();
     name = (fname || 'photo').replace(/\.[^.]+$/, '');
     type = blob.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
     $('editor').hidden = false;
-    status('지울 부분을 붓으로 칠하세요' + (k < 1 ? ` (긴 변 ${MAX_SIDE}px로 줄였습니다)` : ''));
+    status((tapMode ? '지울 물체를 누르세요' : '지울 부분을 붓으로 칠하세요') + (k < 1 ? ` (긴 변 ${MAX_SIDE}px로 줄였습니다)` : ''));
     loadModel().catch(e => status('모델을 불러오지 못했습니다: ' + e.message));   // 칠하는 동안 미리 받음
+    if (tapMode) encode();
   } catch (e) { status('사진을 읽지 못했습니다: ' + e.message); }
 }
 const status = t => $('status').textContent = t;
@@ -97,7 +104,7 @@ function fillLoop() {
   if (Math.hypot(a[0] - b[0], a[1] - b[1]) > Math.max(brushPx() * 1.5, len * 0.15)) return;
   mg.beginPath(); path.forEach((p, i) => i ? mg.lineTo(...p) : mg.moveTo(...p)); mg.closePath(); mg.fill();
 }
-mask.addEventListener('pointerdown', e => { if (busy) return; drawing = true; last = null; path = []; mask.setPointerCapture(e.pointerId); stroke(toImg(e)); });
+mask.addEventListener('pointerdown', e => { if (busy) return; if (tapMode) return pick(toImg(e)); drawing = true; last = null; path = []; mask.setPointerCapture(e.pointerId); stroke(toImg(e)); });
 mask.addEventListener('pointermove', e => { if (drawing) stroke(toImg(e)); });
 const end = () => { if (!drawing) return; drawing = false; last = null; fillLoop(); if (painted) clean(); };
 mask.addEventListener('pointerup', end);
@@ -118,22 +125,91 @@ async function clean() {
     }
     const t0 = performance.now();
     const out = (await s.run({ image: new ort.Tensor('uint8', img, [1, 3, H, W]), mask: new ort.Tensor('uint8', msk, [1, 1, H, W]) })).result.data;
-    history.push(px); future = [];
+    history.push(px); future = []; ver++;
     const res = vg.createImageData(W, H);
     for (let i = 0; i < n; i++) { res.data[i * 4] = out[i]; res.data[i * 4 + 1] = out[n + i]; res.data[i * 4 + 2] = out[2 * n + i]; res.data[i * 4 + 3] = 255; }
     vg.putImageData(res, 0, 0);
-    status(`완료 (${((performance.now() - t0) / 1000).toFixed(1)}초) — 더 지울 곳을 칠하거나 다운로드하세요`);
+    status(`완료 (${((performance.now() - t0) / 1000).toFixed(1)}초) — 더 지울 곳을 고르거나 다운로드하세요`);
   } catch (e) {
     console.error(e);
     status('오류: ' + (e?.message || e));
   }
   mg.clearRect(0, 0, mask.width, mask.height);
   busy = false; $('stage').classList.remove('busy'); updateButtons();
+  if (tapMode) encode();   // 다음 누르기를 빠르게: 바뀐 사진을 미리 분석
+}
+
+// ---------- 눌러서 선택: SlimSAM(Segment Anything 경량판)으로 누른 물체의 윤곽을 찾아 붓 자국처럼 칠함 ----------
+let tapMode = false, sam = null, embed = null;
+function setMode(t) {
+  tapMode = t; $('mBrush').classList.toggle('on', !t); $('mTap').classList.toggle('on', t);
+  $('brushBox').hidden = t; $('stage').classList.toggle('tap', t);
+  if (busy) return;
+  status(t ? '지울 물체를 누르세요' : '지울 부분을 붓으로 칠하세요');
+  if (t && orig) encode();
+}
+$('mBrush').onclick = () => setMode(false);
+$('mTap').onclick = () => setMode(true);
+function loadSam() {
+  if (!sam) {
+    const u = f => new URL('../lib/slimsam/' + f, location.href).href, o = { executionProviders: ['wasm'] };
+    sam = Promise.all([ort.InferenceSession.create(u('vision_encoder_quantized.onnx'), o), ort.InferenceSession.create(u('prompt_encoder_mask_decoder_quantized.onnx'), o)]);
+    sam.catch(() => sam = null);
+  }
+  return sam;
+}
+// 사진 전체 분석(몇 초)은 사진이 바뀔 때만 한 번; 누를 때마다는 가벼운 디코더만 돌림
+function encode() {
+  if (embed && embed.ver === ver) return embed;
+  const W = view.width, H = view.height, s = 1024 / Math.max(W, H), w = Math.round(W * s), h = Math.round(H * s);
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d'); g.drawImage(view, 0, 0, w, h);
+  const d = g.getImageData(0, 0, w, h).data, px = new Float32Array(3 * 1024 * 1024);   // 오른쪽·아래 빈칸은 0
+  const M = [0.485, 0.456, 0.406], S = [0.229, 0.224, 0.225];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4, o = y * 1024 + x;
+    for (let k = 0; k < 3; k++) px[k * 1048576 + o] = (d[i + k] / 255 - M[k]) / S[k];
+  }
+  const e = { ver, s, w, h };
+  e.p = loadSam().then(([enc]) => enc.run({ pixel_values: new ort.Tensor('float32', px, [1, 3, 1024, 1024]) }));
+  e.p.catch(() => { if (embed === e) embed = null; });
+  return embed = e;
+}
+async function pick([x, y]) {
+  busy = true; $('stage').classList.add('busy'); updateButtons();
+  status('물체 찾는 중… (처음엔 모델 14MB를 받습니다)');
+  let found = false;
+  try {
+    const e = encode(), emb = await e.p, [, dec] = await loadSam();
+    const r = await dec.run({
+      input_points: new ort.Tensor('float32', new Float32Array([x * e.s, y * e.s]), [1, 1, 1, 2]),
+      input_labels: new ort.Tensor('int64', new BigInt64Array([1n]), [1, 1, 1]),
+      image_embeddings: emb.image_embeddings, image_positional_embeddings: emb.image_positional_embeddings,
+    });
+    const iou = r.iou_scores.data; let b = 0; for (let k = 1; k < 3; k++) if (iou[k] > iou[b]) b = k;
+    const L = r.pred_masks.data, cw = Math.round(e.w / 4), ch = Math.round(e.h / 4);   // 256×256 중 사진이 차지한 부분만
+    const c = document.createElement('canvas'); c.width = cw; c.height = ch;
+    const g = c.getContext('2d'), im = g.createImageData(cw, ch);
+    for (let yy = 0; yy < ch; yy++) for (let xx = 0; xx < cw; xx++) if (L[b * 65536 + yy * 256 + xx] > 0) {
+      const i = (yy * cw + xx) * 4; im.data[i] = 255; im.data[i + 1] = 45; im.data[i + 2] = 120; im.data[i + 3] = 255; found = true;
+    }
+    if (found) {
+      g.putImageData(im, 0, 0);
+      const W = mask.width, H = mask.height, d = Math.max(2, Math.round(Math.max(W, H) / 400));   // 테두리까지 지우도록 조금 넓힘
+      mg.imageSmoothingEnabled = true;
+      for (let a = 0; a < 16; a++) mg.drawImage(c, d * Math.cos(a * Math.PI / 8), d * Math.sin(a * Math.PI / 8), W, H);
+    } else status('여기서는 물체를 찾지 못했습니다 — 붓으로 칠해 보세요');
+  } catch (err) {
+    console.error(err);
+    status('오류: ' + (err?.message || err));
+  }
+  busy = false; $('stage').classList.remove('busy'); updateButtons();
+  if (found) clean();
 }
 
 // ---------- 되돌리기·비교·저장 ----------
-$('undo').onclick = () => { if (!history.length) return; future.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(history.pop(), 0, 0); updateButtons(); };
-$('redo').onclick = () => { if (!future.length) return; history.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(future.pop(), 0, 0); updateButtons(); };
+$('undo').onclick = () => { if (!history.length || busy) return; ver++; future.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(history.pop(), 0, 0); updateButtons(); };
+$('redo').onclick = () => { if (!future.length || busy) return; ver++; history.push(vg.getImageData(0, 0, view.width, view.height)); vg.putImageData(future.pop(), 0, 0); updateButtons(); };
 let held = null;
 const showOrig = () => { if (busy || !orig || held) return; held = vg.getImageData(0, 0, view.width, view.height); vg.putImageData(orig, 0, 0); };
 const hideOrig = () => { if (held) { vg.putImageData(held, 0, 0); held = null; } };
