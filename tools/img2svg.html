@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>이미지 → 벡터(SVG) | UTIL</title>
+<link rel="stylesheet" href="../style.css">
+<script src="../lib/vtracer/vtracer.js"></script>
+<style>
+  main { max-width: 1100px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+  .pair figure { margin: 0; }
+  .pair figcaption { font-size: 13px; opacity: .7; margin-bottom: 4px; }
+  .pair .box { border: 1px solid #ccc; background: repeating-conic-gradient(#eee 0 25%, #fff 0 50%) 0 0 / 16px 16px; display: flex; align-items: center; justify-content: center; min-height: 200px; }
+  .pair img { max-width: 100%; height: auto; display: block; }
+  .opts label { display: inline-flex; align-items: center; gap: 6px; }
+  .opts input[type=range] { width: 110px; }
+  @media (max-width: 800px) { .pair { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header><a href="../">← UTIL</a><h1>이미지 → 벡터(SVG)</h1></header>
+<main>
+  <p class="note">🔒 이미지는 서버로 전송되지 않고 내 브라우저 안에서만 변환됩니다. 로고·아이콘·도장·선화처럼 색이 단순한 그림일수록 깔끔하게 나옵니다.</p>
+
+  <label id="drop" class="drop">
+    <input type="file" id="file" accept="image/*" hidden>
+    이미지를 끌어다 놓거나 <b>클릭해서 선택</b> · 또는 <b>Ctrl+V</b>로 붙여넣기
+  </label>
+
+  <div class="opts">
+    <label>종류 <select id="kind">
+      <option value="color">컬러 (로고·아이콘)</option>
+      <option value="bw">흑백 (선화·서명·도장)</option>
+      <option value="poster">포스터 (색 많음)</option>
+      <option value="photo">사진</option>
+    </select></label>
+    <label title="결과에 쓸 색의 최대 개수 (컬러일 때). 비워 두면 자동(원본 색 그대로)">색 수 <input type="number" id="colors" min="2" max="64" placeholder="자동"></label>
+    <label title="이보다 작은 얼룩(픽셀 수)은 버립니다">얼룩 제거 <input type="range" id="speckle" min="0" max="64" value="4"><span id="speckleV">4</span></label>
+    <label title="흑백일 때 이 밝기보다 어두운 곳을 그림으로 봅니다">흑백 기준 <input type="range" id="thr" min="1" max="254" value="128"><span id="thrV">128</span></label>
+    <label title="조명이 고르지 않은 사진·스캔본 흑백 변환용"><input type="checkbox" id="adaptive"> 조명 보정</label>
+    <label>윤곽 <select id="mode">
+      <option value="spline">곡선 (매끄럽게)</option>
+      <option value="polygon">직선 (각지게)</option>
+      <option value="pixel">픽셀 그대로</option>
+    </select></label>
+    <label title="결과 크기를 줄이기 위해 경로를 단순화합니다"><input type="checkbox" id="opt" checked> 파일 크기 줄이기</label>
+  </div>
+
+  <span id="status"></span>
+  <div id="result" hidden>
+    <div class="bar">
+      <b id="summary"></b>
+      <span><input id="name" size="22"> <button id="save">.svg 다운로드</button> <button id="copy">SVG 코드 복사</button></span>
+    </div>
+    <div class="pair">
+      <figure><figcaption>원본</figcaption><div class="box"><img id="imOrig" alt="원본"></div></figure>
+      <figure><figcaption>벡터 (SVG)</figcaption><div class="box"><img id="imSvg" alt="벡터 결과"></div></figure>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+// 가는 획(2px 글자 획 등)은 번진 가장자리 때문에 바탕 덩어리에 합쳐져 사라지므로 작은 그림은 최대 2배로 키워 변환.
+// 긴 변은 TRACE_SIDE까지만 (브라우저가 오래 멈추지 않게, 더 큰 그림은 줄여서 변환)
+const TRACE_SIDE = 2400;
+let src = null, svg = '', timer = 0;
+
+async function load(blob, name) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const k = Math.min(2, TRACE_SIDE / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(bmp, 0, 0, c.width, c.height);
+    src = { canvas: c, k, ow: bmp.width, oh: bmp.height };
+    $('imOrig').src = URL.createObjectURL(blob);
+    $('name').value = (name || 'vector').replace(/\.[^.]+$/, '');
+    convert();
+  } catch (e) { $('status').textContent = '이미지를 읽지 못했습니다: ' + e.message; }
+}
+
+function options() {
+  const kind = $('kind').value, o = { mode: $('mode').value, filterSpeckle: +$('speckle').value, optimize: $('opt').checked ? 2 : 0 };
+  if (kind === 'bw') Object.assign(o, { clustering: 'bw', binaryThreshold: +$('thr').value, adaptive: $('adaptive').checked });
+  else if (kind === 'color') { if ($('colors').value) o.maxColors = Math.max(2, Math.min(64, +$('colors').value)); }
+  else o.preset = kind;   // poster·photo: 엔진 기본값 묶음
+  return o;
+}
+
+async function convert() {
+  if (!src) return;
+  $('status').textContent = '변환 중… (처음엔 엔진 0.7MB를 받습니다)';
+  await new Promise(r => setTimeout(r, 30));   // 상태 글자가 먼저 그려지게
+  try {
+    const vt = await loadVTracer(), c = src.canvas;
+    const t0 = performance.now();
+    const px = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    svg = vt.vectorize_rgba(new Uint8Array(px.buffer.slice(0)), c.width, c.height, options());
+    // 좌표는 변환한 크기 그대로 두고(viewBox), 보이는 크기는 원본과 같게
+    svg = svg.replace(/<svg([^>]*?)>/, (m, a) => `<svg${a.replace(/\s(viewBox|width|height)="[^"]*"/g, '')} viewBox="0 0 ${c.width} ${c.height}" width="${src.ow}" height="${src.oh}">`);
+    const paths = (svg.match(/<path/g) || []).length, kb = new Blob([svg]).size / 1024;
+    URL.revokeObjectURL($('imSvg').src);
+    $('imSvg').src = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+    $('summary').textContent = `경로 ${paths}개 · ${kb < 1024 ? kb.toFixed(0) + 'KB' : (kb / 1024).toFixed(1) + 'MB'} · ${((performance.now() - t0) / 1000).toFixed(1)}초` + (src.k < 1 ? ` (긴 변 ${TRACE_SIDE}px로 줄여 변환)` : '');
+    $('result').hidden = false;
+    $('status').textContent = paths > 5000 ? '완료 — 경로가 아주 많습니다. 색 수를 줄이거나 얼룩 제거를 키워 보세요.' : '완료';
+  } catch (e) {
+    console.error(e);
+    $('status').textContent = '오류: ' + (e?.message || e);
+  }
+}
+
+// 옵션 바꾸면 잠깐 뒤 다시 변환
+const sync = () => {
+  $('speckleV').textContent = $('speckle').value; $('thrV').textContent = $('thr').value;
+  const k = $('kind').value;
+  $('colors').disabled = k !== 'color'; $('thr').disabled = $('adaptive').disabled = k !== 'bw';
+};
+document.querySelectorAll('.opts input, .opts select').forEach(el => el.addEventListener('input', () => { sync(); clearTimeout(timer); timer = setTimeout(convert, 400); }));
+sync();
+
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+  a.download = ($('name').value || 'vector').replace(/\.svg$/i, '') + '.svg';
+  a.click();
+};
+$('copy').onclick = async () => { await navigator.clipboard.writeText(svg); $('status').textContent = 'SVG 코드를 복사했습니다'; };
+$('file').onchange = e => { const f = e.target.files[0]; if (f) load(f, f.name); e.target.value = ''; };
+const drop = $('drop');
+['dragover', 'dragenter'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('on'); }));
+['dragleave', 'drop'].forEach(t => drop.addEventListener(t, () => drop.classList.remove('on')));
+drop.addEventListener('drop', e => { e.preventDefault(); const f = [...e.dataTransfer.files].find(f => f.type.startsWith('image/')); if (f) load(f, f.name); });
+document.addEventListener('paste', e => {
+  const it = [...(e.clipboardData?.items || [])].find(i => i.type.startsWith('image/'));
+  if (!it) return;
+  e.preventDefault();
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  load(it.getAsFile(), `붙여넣기_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`);
+});
+</script>
+</body>
+</html>
