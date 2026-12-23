@@ -40,7 +40,7 @@
       <span class="seg"><button id="mBrush" class="on">🖌 붓으로 칠하기</button><button id="mTap">👆 눌러서 선택</button></span>
       <label id="brushBox">붓 크기 <input type="range" id="brush" min="5" max="150" value="40"></label>
       <span id="tapBox" hidden><button id="erase" class="go" disabled>✓ 선택한 것 지우기</button> <button id="unsel" disabled>선택 취소</button></span>
-      <label title="자연스럽게: 처음 한 번 106MB를 받고 몇 초 더 걸립니다 · 빠르게: 28MB, 1초 안팎">품질 <select id="quality"><option value="lama">자연스럽게</option><option value="migan">빠르게</option></select></label>
+      <label title="자연스럽게: 처음 한 번 59MB를 받고 몇 초 더 걸립니다 · 빠르게: 28MB, 1초 안팎">품질 <select id="quality"><option value="lama">자연스럽게</option><option value="migan">빠르게</option></select></label>
       <button id="undo" disabled>↶ 되돌리기</button>
       <button id="redo" disabled>↷ 다시</button>
       <button id="hold" title="누르고 있는 동안 원본을 보여 줍니다">원본 보기 (누르고 있기)</button>
@@ -157,17 +157,17 @@ let lama = null;
 function loadLama() {
   if (!lama) {
     lama = (async () => {
-      const TOTAL = 106290728, parts = [];
+      const TOTAL = 58767984, parts = [];
       let got = 0;
-      for (let i = 0; i < 3; i++) {
-        const r = await fetch(new URL(`../lib/lama/lama_f16w.onnx.part${i}`, location.href));
+      for (let i = 0; i < 2; i++) {
+        const r = await fetch(new URL(`../lib/lama/lama_q8k.onnx.part${i}`, location.href));
         if (!r.ok) throw new Error(`모델 파일을 받지 못했습니다 (${r.status})`);
         const rd = r.body.getReader();
         for (;;) {
           const { done, value } = await rd.read();
           if (done) break;
           parts.push(value); got += value.length;
-          status(`지우는 모델 받는 중… ${Math.round(got / TOTAL * 100)}% (처음 한 번만 106MB)`);
+          status(`지우는 모델 받는 중… ${Math.round(got / TOTAL * 100)}% (처음 한 번만 59MB)`);
         }
       }
       const buf = new Uint8Array(got);
