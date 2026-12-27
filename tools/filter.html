@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>사진 필터 | UTIL</title>
+<link rel="stylesheet" href="../style.css">
+<style>
+main { max-width: 960px; }
+[hidden] { display: none !important; }
+#stage { background: #1d1f23; border-radius: 8px; display: grid; place-items: center; min-height: 240px; overflow: hidden; }
+#view { display: block; max-width: 100%; max-height: 48vh; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
+.row button, .row label.btn, .row select { min-height: 40px; padding: 8px 14px; font: inherit; border: 1px solid #bbc; border-radius: 6px; background: #fff; cursor: pointer; }
+.row button:disabled { color: #999; cursor: default; }
+.row button.main { background: #2b3a55; color: #fff; border-color: #2b3a55; }
+#before { touch-action: none; user-select: none; -webkit-user-select: none; }
+.presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+.presets button { padding: 0 0 6px; border: 2px solid transparent; border-radius: 8px; background: #fff; font: inherit; font-size: .85em; overflow: hidden; position: relative; }
+.presets button[aria-pressed=true] { border-color: #2b3a55; box-shadow: 0 0 0 1px #2b3a55; font-weight: bold; }
+.presets canvas { display: block; width: 100%; height: 78px; object-fit: cover; margin-bottom: 5px; }
+.presets span { display: block; padding: 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#panel { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px; }
+#panel label { display: grid; grid-template-columns: 1fr auto; font-size: .9em; margin: 7px 0; }
+#panel input { grid-column: 1 / -1; width: 100%; height: 24px; margin: 0; accent-color: #2b3a55; }
+#panel output { color: #666; font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 3px solid #6b9bff; outline-offset: 2px; }
+#panel { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 20px; }
+#main-slider { max-width: 340px; font-size: .9em; }
+#main-slider label { display: grid; grid-template-columns: 1fr auto; }
+#main-slider input { grid-column: 1 / -1; width: 100%; height: 24px; margin: 0; accent-color: #2b3a55; }
+details { margin: 12px 0; } summary { cursor: pointer; padding: 8px 0; font-weight: bold; }
+.tabs { display: flex; margin: 16px 0 10px; }
+.tabs button { flex: 1; max-width: 180px; min-height: 44px; font: inherit; border: 1px solid #2b3a55; background: #fff; color: #2b3a55; }
+.tabs button:first-child { border-radius: 8px 0 0 8px; } .tabs button:last-child { border-radius: 0 8px 8px 0; border-left: 0; }
+.tabs button[aria-pressed=true] { background: #2b3a55; color: #fff; font-weight: bold; }
+</style>
+</head>
+<body>
+<header><a href="../">← UTIL</a><h1>사진 필터</h1></header>
+<main>
+  <p class="note">사진을 넣고 필터를 누르면 효과가 적용됩니다. 사진은 브라우저 안에서만 처리되고 서버로 올라가지 않습니다.</p>
+  <label class="drop" id="drop">사진을 끌어다 놓거나 눌러서 선택 (⌘V / Ctrl+V 붙여넣기 가능)
+    <input type="file" id="file" accept="image/*" hidden></label>
+  <p id="msg" class="note" role="status"></p>
+
+  <div id="app" hidden>
+    <div id="stage"><canvas id="view"></canvas></div>
+    <div class="row">
+      <button id="before">누르고 있으면 원본</button>
+      <button id="undo" disabled>되돌리기</button>
+      <button id="reset">원본으로</button>
+      <select id="fmt" aria-label="저장 형식"><option value="image/jpeg">JPG</option><option value="image/png">PNG</option></select>
+      <button id="save" class="main">사진 저장</button>
+    </div>
+    <div class="tabs" role="group" aria-label="필터 종류"><button id="tab-color">컬러</button><button id="tab-bw">흑백</button></div>
+    <div id="presets" class="presets"></div>
+    <div id="main-slider" class="row"></div>
+    <details>
+      <summary>세부 조절 · 내 프리셋</summary>
+      <div id="panel"></div>
+      <div class="row">
+        <button id="keep">지금 설정을 내 프리셋으로 저장</button>
+        <label class="btn">라이트룸 프리셋(.xmp) 불러오기<input type="file" id="xmp" accept=".xmp" multiple hidden></label>
+        <button id="drop-mine" hidden>선택한 내 프리셋 삭제</button>
+      </div>
+    </details>
+  </div>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+
+// ── 설정값: 라이트룸과 같은 이름·범위 (-100~100, 노출만 EV) ──────────────
+const ZERO = { exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0, temp: 0, tint: 0,
+  vibrance: 0, saturation: 0, clarity: 0, vignette: 0, grain: 0, bw: 0,
+  shHue: 0, shSat: 0, hiHue: 0, hiSat: 0, balance: 0,
+  hue: [0,0,0,0,0,0,0,0], sat: [0,0,0,0,0,0,0,0], lum: [0,0,0,0,0,0,0,0], // 빨강 주황 노랑 초록 청록 파랑 보라 자홍
+  curve: null, curveR: null, curveG: null, curveB: null };              // [[입력,출력], …] 0~255
+const make = p => ({ ...structuredClone(ZERO), ...structuredClone(p) });
+const FADE = [[0,28],[64,72],[190,196],[255,246]];
+
+const BUILTIN = {
+  color: [
+    ['원본', {}],
+    ['또렷하게', { contrast: 18, highlights: -20, shadows: 18, clarity: 25, vibrance: 18 }],
+    ['밝고 화사하게', { exposure: .35, contrast: -8, highlights: -30, shadows: 35, whites: 12, vibrance: 20, temp: 4 }],
+    ['따뜻하게', { temp: 28, tint: 4, vibrance: 10, highlights: -12, shadows: 10 }],
+    ['시원하게', { temp: -26, tint: -3, contrast: 8, vibrance: 8 }],
+    ['맑은 피부', { exposure: .22, contrast: -6, highlights: -22, shadows: 22, clarity: -18, vibrance: 10, sat: [-6,-10,-8,0,0,0,0,0], lum: [6,16,8,0,0,0,0,0] }],
+    ['부드러운 필름', { contrast: -10, highlights: -25, shadows: 20, clarity: -10, temp: 8, saturation: -10, curve: FADE, grain: 14 }],
+    ['로맨틱 핑크', { exposure: .15, contrast: -12, tint: 14, temp: 5, shHue: 320, shSat: 18, hiHue: 25, hiSat: 14, curve: FADE }],
+    ['선명한 자연', { contrast: 14, highlights: -40, shadows: 30, clarity: 28, vibrance: 38, sat: [0,0,5,10,8,12,0,0], lum: [0,0,0,-6,0,-14,0,0] }],
+    ['골든 아워', { temp: 30, tint: 6, highlights: -25, shadows: 15, vibrance: 15, shHue: 255, shSat: 12, hiHue: 42, hiSat: 32, vignette: -12 }],
+    ['틸 앤 오렌지', { contrast: 16, highlights: -20, shadows: 12, shHue: 190, shSat: 36, hiHue: 35, hiSat: 26, hue: [8,0,-15,25,-8,-18,0,0], sat: [0,14,-12,-30,10,0,0,0], vignette: -14 }],
+    ['차분한 숲', { contrast: 8, highlights: -30, saturation: -8, temp: -6, hue: [0,0,-10,22,0,0,0,0], sat: [0,0,-30,-35,0,-15,0,0], lum: [0,0,-8,-20,0,-10,0,0], curve: [[0,16],[70,64],[190,190],[255,248]] }],
+    ['빈티지', { contrast: -8, temp: 16, saturation: -22, shHue: 210, shSat: 16, hiHue: 45, hiSat: 24, curve: FADE, grain: 26, vignette: -22 }],
+    ['빛바랜 무드', { contrast: -18, saturation: -28, shadows: 18, curve: [[0,42],[80,88],[190,190],[255,236]], grain: 12 }],
+    ['시네마', { contrast: 20, highlights: -35, shadows: -8, saturation: -14, temp: -8, shHue: 205, shSat: 30, hiHue: 40, hiSat: 14, vignette: -26 }],
+    ['네온 나이트', { contrast: 22, clarity: 18, temp: -20, tint: 18, vibrance: 35, shHue: 245, shSat: 34, hiHue: 320, hiSat: 20, blacks: -10 }],
+  ],
+  bw: [
+    ['클래식 흑백', { bw: 1, contrast: 18, clarity: 14 }],
+    ['부드러운 흑백', { bw: 1, contrast: -14, highlights: -20, shadows: 24, clarity: -12 }],
+    ['강한 흑백', { bw: 1, contrast: 48, blacks: -18, whites: 14, clarity: 30, lum: [0,10,5,0,-10,-30,0,0], grain: 18, vignette: -18 }],
+    ['밝은 흑백', { bw: 1, exposure: .4, contrast: -4, highlights: -18, shadows: 34, whites: 14 }],
+    ['어두운 흑백', { bw: 1, exposure: -.45, contrast: 26, highlights: 14, shadows: -14, vignette: -34 }],
+    ['인물 흑백', { bw: 1, contrast: 10, shadows: 14, clarity: -14, lum: [18,28,14,0,0,-14,0,0] }],
+    ['풍경 흑백', { bw: 1, contrast: 24, highlights: -30, clarity: 34, lum: [10,10,18,8,-34,-60,0,0] }],
+    ['필름 흑백', { bw: 1, contrast: 8, curve: FADE, grain: 34, vignette: -12 }],
+    ['바랜 흑백', { bw: 1, contrast: -16, curve: [[0,46],[80,90],[190,192],[255,234]], grain: 14 }],
+    ['세피아', { bw: 1, contrast: 6, shHue: 32, shSat: 34, hiHue: 42, hiSat: 30, curve: FADE, vignette: -14 }],
+    ['차가운 흑백', { bw: 1, contrast: 14, shHue: 215, shSat: 28, hiHue: 205, hiSat: 10 }],
+  ],
+};
+
+const SLIDERS = [
+  ['strength', '필터 강도', 0, 100, 1], ['exposure', '노출', -3, 3, .05], ['contrast', '대비'], ['highlights', '밝은 영역'], ['shadows', '어두운 영역'],
+  ['whites', '흰색 계열'], ['blacks', '검정 계열'], ['temp', '색온도'], ['tint', '색조'], ['vibrance', '생동감'], ['saturation', '채도'],
+  ['clarity', '부분 대비'], ['vignette', '비네팅'], ['grain', '그레인', 0, 100, 1],
+];
+
+// ── WebGL 엔진: 미리보기·썸네일·저장이 모두 같은 계산을 씀 ───────────────
+const VS = `#version 300 es
+in vec2 p; out vec2 uv; void main(){ uv = vec2(p.x, 1.-p.y); gl_Position = vec4(p*2.-1., 0, 1); }`;
+const FS = `#version 300 es
+precision highp float;
+in vec2 uv; out vec4 o;
+uniform sampler2D img, soft, lut;
+uniform vec2 size;
+uniform float strength, exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance, saturation, clarity, vignette, grain, bw, shSat, hiSat, balance;
+uniform vec3 shCol, hiCol;
+uniform float hue[8], sat[8], lum[8];
+const float C[9] = float[9](0., 30., 60., 120., 180., 240., 275., 315., 360.);
+float Y(vec3 c){ return dot(c, vec3(.2126, .7152, .0722)); }
+vec3 hsv(vec3 c){
+  float mx = max(c.r, max(c.g, c.b)), d = mx - min(c.r, min(c.g, c.b)), h = 0.;
+  if (d > 1e-5) h = mx == c.r ? mod((c.g-c.b)/d, 6.) : mx == c.g ? (c.b-c.r)/d + 2. : (c.r-c.g)/d + 4.;
+  return vec3(h*60., mx > 1e-5 ? d/mx : 0., mx);
+}
+vec3 rgb(vec3 c){ vec3 k = mod(vec3(5,3,1) + c.x/60., 6.); return c.z - c.z*c.y*clamp(min(k, 4.-k), 0., 1.); }
+float hash(vec2 p){ vec3 q = fract(vec3(p.xyx)*.1031); q += dot(q, q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y); }
+void main(){
+  vec4 src = texture(img, uv); vec3 c = src.rgb;
+  // 화이트밸런스·노출은 선형 공간에서
+  vec3 g = exp2(vec3(.45*temp + .12*tint, -.22*tint, -.55*temp + .12*tint)); g /= Y(g);
+  c = pow(pow(c, vec3(2.2)) * g * exp2(exposure), vec3(1./2.2));
+  // 부분 대비
+  float b = 0.; vec2 px = 1./vec2(textureSize(soft, 0));
+  for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) b += Y(texture(soft, uv + vec2(i, j)*px).rgb)/9.;
+  float L0 = Y(src.rgb); c += clarity*.7*(L0-b)*4.*L0*(1.-L0);
+  c = max(c, 0.);
+  // 밝은/어두운 영역
+  float L = clamp(Y(c), 0., 1.), I = 1.-L;
+  float N = L + shadows*.85*L*I*I*I + highlights*.85*L*L*L*I + whites*.18*L*L*L*L;
+  c *= max(N, 0.)/max(L, 1e-4);
+  c += blacks*.16*I*I*I*I;
+  c = clamp(c, 0., 1.);
+  c = contrast >= 0. ? mix(c, c*c*(3.-2.*c), contrast) : mix(c, .5+(c-.5)*.45, -contrast);
+  c = vec3(texture(lut, vec2((c.r*255.+.5)/256., .5)).r, texture(lut, vec2((c.g*255.+.5)/256., .5)).g, texture(lut, vec2((c.b*255.+.5)/256., .5)).b);
+  // 색상별 색조·채도·밝기
+  vec3 h = hsv(c); float dh = 0., ds = 0., dl = 0.;
+  for (int i = 0; i < 8; i++) if (h.x >= C[i] && h.x <= C[i+1]) {
+    float t = smoothstep(0., 1., (h.x-C[i])/(C[i+1]-C[i])); int k = (i+1)%8;
+    dh = mix(hue[i], hue[k], t); ds = mix(sat[i], sat[k], t); dl = mix(lum[i], lum[k], t); break;
+  }
+  float w = smoothstep(0., .25, h.y);
+  c = rgb(vec3(mod(h.x + dh*30.*w + 360., 360.), clamp(h.y*(1.+ds), 0., 1.), h.z));
+  c *= 1. + dl*.5*w*h.y;
+  // 생동감은 이미 진한 색을 덜 건드림
+  float s = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+  c = mix(vec3(Y(c)), c, max(0., (1.+saturation)*(1.+vibrance*(1.-s)*.9)));
+  c = mix(c, vec3(Y(c)), bw);
+  // 색 보정(어두운 쪽/밝은 쪽 색 입히기)
+  float M = clamp(Y(c) + balance*.25, 0., 1.);
+  c += (shCol-Y(shCol))*shSat*.4*(1.-M)*(1.-M)*smoothstep(0., .15, M) + (hiCol-Y(hiCol))*hiSat*.4*M*M*(1.-.6*M);
+  vec2 q = (uv-.5)*2.; float r = smoothstep(.25, 1.25, length(q)/1.2);
+  c = vignette < 0. ? c*(1.+vignette*r*.9) : mix(c, vec3(1), vignette*r*.8);
+  // 그레인 크기는 사진 크기에 비례 → 미리보기와 저장본이 같은 모양
+  vec2 gp = uv*size/max(size.x, size.y)*1100.;
+  c += (noise(gp)+noise(gp*2.03+17.)-1.)*grain*.28*(.35+2.6*L*(1.-L));
+  o = vec4(mix(src.rgb, clamp(c, 0., 1.), strength), src.a);
+}`;
+
+class Engine {
+  constructor() {
+    this.cv = document.createElement('canvas');
+    const g = this.g = this.cv.getContext('webgl2', { preserveDrawingBuffer: true, premultipliedAlpha: false });
+    if (!g) throw Error('이 브라우저는 WebGL2를 지원하지 않습니다. 최신 Chrome이나 Safari에서 열어주세요.');
+    const pr = this.pr = g.createProgram();
+    for (const [t, s] of [[g.VERTEX_SHADER, VS], [g.FRAGMENT_SHADER, FS]]) {
+      const sh = g.createShader(t); g.shaderSource(sh, s); g.compileShader(sh);
+      if (!g.getShaderParameter(sh, g.COMPILE_STATUS)) throw Error(g.getShaderInfoLog(sh));
+      g.attachShader(pr, sh);
+    }
+    g.linkProgram(pr); if (!g.getProgramParameter(pr, g.LINK_STATUS)) throw Error(g.getProgramInfoLog(pr));
+    g.useProgram(pr);
+    g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer());
+    g.bufferData(g.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 1,1]), g.STATIC_DRAW);
+    const a = g.getAttribLocation(pr, 'p'); g.enableVertexAttribArray(a); g.vertexAttribPointer(a, 2, g.FLOAT, false, 0, 0);
+    this.max = Math.min(g.getParameter(g.MAX_TEXTURE_SIZE), ...g.getParameter(g.MAX_VIEWPORT_DIMS));
+    ['img', 'soft', 'lut'].forEach((n, i) => g.uniform1i(this.u(n), i));
+    this.lut = this.texture();
+  }
+  u(n) { return this.g.getUniformLocation(this.pr, n); }
+  texture(src) {
+    const g = this.g, t = g.createTexture(); g.activeTexture(g.TEXTURE0); g.bindTexture(g.TEXTURE_2D, t);
+    for (const [k, v] of [[g.TEXTURE_MIN_FILTER, g.LINEAR], [g.TEXTURE_MAG_FILTER, g.LINEAR], [g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE], [g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE]]) g.texParameteri(g.TEXTURE_2D, k, v);
+    if (src) g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, src);
+    return t;
+  }
+  photo(cv, soft) { return { w: cv.width, h: cv.height, img: this.texture(cv), soft: this.texture(soft) }; }
+  free(p) { if (p) { this.g.deleteTexture(p.img); this.g.deleteTexture(p.soft); } }
+  draw(p, s, strength) {
+    const g = this.g; if (this.cv.width !== p.w || this.cv.height !== p.h) { this.cv.width = p.w; this.cv.height = p.h; }
+    g.viewport(0, 0, p.w, p.h);
+    const main = curve(s.curve), ch = [s.curveR, s.curveG, s.curveB].map(curve), d = new Uint8Array(1024);
+    for (let i = 0; i < 256; i++) { for (let k = 0; k < 3; k++) d[i*4+k] = Math.round(ch[k][Math.round(main[i])]); d[i*4+3] = 255; }
+    [p.img, p.soft, this.lut].forEach((t, i) => { g.activeTexture(g.TEXTURE0 + i); g.bindTexture(g.TEXTURE_2D, t); });
+    g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 256, 1, 0, g.RGBA, g.UNSIGNED_BYTE, d);
+    for (const k of ['contrast','highlights','shadows','whites','blacks','temp','tint','vibrance','saturation','clarity','vignette','grain','shSat','hiSat','balance']) g.uniform1f(this.u(k), s[k]/100);
+    g.uniform1f(this.u('exposure'), s.exposure); g.uniform1f(this.u('bw'), s.bw); g.uniform1f(this.u('strength'), strength);
+    g.uniform2f(this.u('size'), p.w, p.h);
+    g.uniform3fv(this.u('shCol'), hueRGB(s.shHue)); g.uniform3fv(this.u('hiCol'), hueRGB(s.hiHue));
+    for (const k of ['hue','sat','lum']) g.uniform1fv(this.u(k), s[k].map(v => v/100));
+    g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    if (g.isContextLost()) throw Error('그래픽 메모리가 부족합니다. 페이지를 새로 고친 뒤 더 작은 사진으로 해보세요.');
+    return this.cv;
+  }
+}
+const hueRGB = h => [5, 3, 1].map(n => { const k = (n + h/60) % 6; return 1 - Math.max(0, Math.min(k, 4 - k, 1)); });
+
+// 점들을 부드럽게 잇는 톤 커브 (단조 3차 보간: 점 사이에서 튀지 않음)
+function curve(pts) {
+  if (!pts || pts.length < 2) return Array.from({ length: 256 }, (_, i) => i);
+  const p = [...pts].sort((a, b) => a[0]-b[0]).filter((v, i, a) => !i || v[0] > a[i-1][0]), n = p.length;
+  if (n < 2) return curve(null);
+  const d = [], m = [];
+  for (let i = 0; i < n-1; i++) d[i] = (p[i+1][1]-p[i][1])/(p[i+1][0]-p[i][0]);
+  m[0] = d[0]; m[n-1] = d[n-2];
+  for (let i = 1; i < n-1; i++) m[i] = d[i-1]*d[i] <= 0 ? 0 : 2*d[i-1]*d[i]/(d[i-1]+d[i]);
+  return Array.from({ length: 256 }, (_, x) => {
+    if (x <= p[0][0]) return p[0][1]; if (x >= p[n-1][0]) return p[n-1][1];
+    let i = 0; while (x > p[i+1][0]) i++;
+    const h = p[i+1][0]-p[i][0], t = (x-p[i][0])/h, t2 = t*t, t3 = t2*t;
+    return Math.max(0, Math.min(255, (2*t3-3*t2+1)*p[i][1] + (t3-2*t2+t)*h*m[i] + (3*t2-2*t3)*p[i+1][1] + (t3-t2)*h*m[i+1]));
+  });
+}
+
+// ── 라이트룸 .xmp 프리셋 읽기 ────────────────────────────────────────────
+const CRS = 'http://ns.adobe.com/camera-raw-settings/1.0/', RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
+const COLORS = ['Red', 'Orange', 'Yellow', 'Green', 'Aqua', 'Blue', 'Purple', 'Magenta'];
+function readXmp(text, fallback) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  const desc = [...doc.getElementsByTagNameNS(RDF, 'Description')].find(e => [...e.attributes].some(a => a.namespaceURI === CRS) || [...e.children].some(c => c.namespaceURI === CRS));
+  if (doc.querySelector('parsererror') || !desc) throw Error('라이트룸 프리셋 형식이 아닙니다.');
+  const child = k => [...desc.children].find(c => c.namespaceURI === CRS && c.localName === k);
+  const raw = k => desc.getAttributeNS(CRS, k) || (child(k) && !child(k).children.length ? child(k).textContent.trim() : '');
+  const num = (...ks) => { for (const k of ks) { const v = parseFloat(raw(k)); if (Number.isFinite(v)) return v; } return 0; };
+  const items = k => child(k) ? [...child(k).getElementsByTagNameNS(RDF, 'li')].map(e => e.textContent.trim()) : [];
+  const pts = k => { const p = items(k).map(t => t.split(',').map(Number)).filter(a => a.length === 2 && a.every(Number.isFinite)); return p.length > 1 && p.some(a => a[0] !== a[1]) ? p : null; };
+  const bw = /^true$/i.test(raw('ConvertToGrayscale')) || /monochrome|b&w/i.test(raw('CameraProfile')) || raw('Treatment') === 'Black & White';
+  const s = make({
+    exposure: num('Exposure2012'), contrast: num('Contrast2012'), highlights: num('Highlights2012'), shadows: num('Shadows2012'),
+    whites: num('Whites2012'), blacks: num('Blacks2012'), temp: num('IncrementalTemperature'), tint: num('IncrementalTint'),
+    vibrance: num('Vibrance'), saturation: num('Saturation'), clarity: num('Clarity2012'), vignette: num('PostCropVignetteAmount'), grain: num('GrainAmount'), bw: bw ? 1 : 0,
+    shHue: num('SplitToningShadowHue'), shSat: num('SplitToningShadowSaturation'), hiHue: num('SplitToningHighlightHue'), hiSat: num('SplitToningHighlightSaturation'), balance: num('SplitToningBalance'),
+    hue: COLORS.map(c => num('HueAdjustment'+c)), sat: COLORS.map(c => num('SaturationAdjustment'+c)),
+    lum: COLORS.map(c => bw ? num('GrayMixer'+c) : num('LuminanceAdjustment'+c)),
+    curve: pts('ToneCurvePV2012'), curveR: pts('ToneCurvePV2012Red'), curveG: pts('ToneCurvePV2012Green'), curveB: pts('ToneCurvePV2012Blue'),
+  });
+  const skipped = [];
+  for (const [label, on] of [
+    ['디헤이즈', num('Dehaze')], ['텍스처', num('Texture')], ['색온도(켈빈)', raw('Temperature') && raw('WhiteBalance') !== 'As Shot'],
+    ['중간톤 색보정', num('ColorGradeMidtoneSat', 'ColorGradeGlobalSat')], ['색상 프로필', child('Look')?.children.length],
+    ['구간별 톤 커브', num('ParametricShadows') || num('ParametricDarks') || num('ParametricLights') || num('ParametricHighlights')],
+    ['마스크', child('MaskGroupBasedCorrections') || child('GradientBasedCorrections') || child('CircularGradientBasedCorrections')],
+    ['카메라 보정', num('RedHue') || num('GreenHue') || num('BlueHue') || num('RedSaturation') || num('GreenSaturation') || num('BlueSaturation')]]) if (on) skipped.push(label);
+  return { name: items('Name')[0] || fallback, s, skipped };
+}
+
+// ── 상태 ──────────────────────────────────────────────────────────────────
+let eng, full = null, prev = null, thumb = null, fileName = 'photo';
+let cur = make({}), strength = 100, picked = '원본', history = [], tab = 'color', showBefore = false, queued = false;
+const KEY = 'util.filter.presets';
+let mine = [];
+try { mine = JSON.parse(localStorage.getItem(KEY) || '[]').filter(p => typeof p?.name === 'string' && p.s).map(p => ({ name: p.name, s: make(p.s) })); } catch { mine = []; }
+const store = () => { try { localStorage.setItem(KEY, JSON.stringify(mine)); return true; } catch { return false; } };
+const say = t => { $('msg').textContent = t; };
+
+const fit = (src, max) => {
+  const w = src.width, h = src.height, k = Math.min(1, max/Math.max(w, h));
+  const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w*k)); c.height = Math.max(1, Math.round(h*k));
+  const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(src, 0, 0, c.width, c.height); return c;
+};
+const softOf = cv => fit(fit(cv, 256), 48);
+
+async function open(file) {
+  if (!file) return;
+  say('사진을 여는 중…');
+  try {
+    eng ??= new Engine();
+    let bmp;
+    try { bmp = await createImageBitmap(file); }
+    catch { throw Error(/hei[cf]/i.test(file.type + file.name) ? 'HEIC 사진은 이 브라우저에서 열 수 없습니다. Safari로 열거나 JPG로 바꿔주세요.' : '열 수 없는 사진 형식입니다. JPG, PNG, WebP를 넣어주세요.'); }
+    const W = bmp.width, H = bmp.height;
+    // 너무 큰 사진은 브라우저 한도에 맞춰 줄임
+    const limit = Math.min(eng.max, 12000, Math.floor(Math.max(W, H)*Math.min(1, Math.sqrt(60e6/(W*H)))));
+    full = fit(bmp, limit); bmp.close();
+    eng.free(prev); eng.free(thumb);
+    const soft = softOf(full);
+    prev = eng.photo(fit(full, 1600), soft); thumb = eng.photo(fit(full, 240), soft);
+    fileName = (file.name || 'photo').replace(/\.[^.]+$/, '');
+    $('app').hidden = false; history = []; $('undo').disabled = true;
+    say(`${W} × ${H}` + (full.width < W ? ` (사진이 커서 ${full.width} × ${full.height}로 줄였습니다)` : ''));
+    buildPresets(); draw();
+  } catch (e) { say(e.message); }
+}
+
+function paint(cv, p, s, k) { const r = eng.draw(p, s, k); cv.width = p.w; cv.height = p.h; cv.getContext('2d').drawImage(r, 0, 0); }
+function draw() {
+  if (queued || !prev) return; queued = true;
+  requestAnimationFrame(() => { queued = false; try { paint($('view'), prev, cur, showBefore ? 0 : strength/100); } catch (e) { say(e.message); } });
+}
+
+function buildPresets() {
+  const root = $('presets'); root.textContent = '';
+  const own = mine.map((p, i) => [p.name, p.s, 'mine:' + i]).filter(p => !!p[1].bw === (tab === 'bw'));
+  for (const [name, p, id = name] of [...BUILTIN[tab], ...own]) {
+    const b = document.createElement('button'), c = document.createElement('canvas'), t = document.createElement('span');
+    t.textContent = name; b.title = name; b.dataset.id = id; b.append(c, t); root.append(b);
+    paint(c, thumb, make(p), 1);
+    b.onclick = () => { remember(); cur = make(p); strength = 100; picked = id; sync(); draw(); };
+  }
+  sync();
+}
+function showTab(t) { tab = t; buildPresets(); }
+$('tab-color').onclick = () => showTab('color');
+$('tab-bw').onclick = () => showTab('bw');
+
+function remember() { history.push({ cur: structuredClone(cur), strength, picked }); if (history.length > 50) history.shift(); $('undo').disabled = false; }
+function sync() {
+  for (const b of document.querySelectorAll('.presets button')) b.setAttribute('aria-pressed', b.dataset.id === picked);
+  for (const [k] of SLIDERS) { const v = k === 'strength' ? strength : cur[k]; $('s-' + k).value = v; $('o-' + k).textContent = k === 'exposure' ? v.toFixed(2) : Math.round(v); }
+  for (const t of ['color', 'bw']) $('tab-' + t).setAttribute('aria-pressed', t === tab);
+  $('drop-mine').hidden = !picked.startsWith('mine:');
+}
+
+for (const [k, label, lo = -100, hi = 100, step = 1] of SLIDERS) {
+  const l = document.createElement('label'), o = document.createElement('output'), i = document.createElement('input');
+  Object.assign(i, { type: 'range', id: 's-' + k, min: lo, max: hi, step }); o.id = 'o-' + k; l.append(label, o, i); $(k === 'strength' ? 'main-slider' : 'panel').append(l);
+  let moving = false;
+  i.oninput = () => { if (!moving) { remember(); moving = true; } if (k === 'strength') strength = +i.value; else cur[k] = +i.value; sync(); draw(); };
+  i.onchange = () => { moving = false; };
+  i.ondblclick = () => { remember(); if (k === 'strength') strength = 100; else cur[k] = 0; sync(); draw(); };
+}
+
+$('undo').onclick = () => { const h = history.pop(); if (h) ({ cur, strength, picked } = h); $('undo').disabled = !history.length; sync(); draw(); };
+$('reset').onclick = () => { remember(); cur = make({}); strength = 100; picked = '원본'; sync(); draw(); };
+const peek = v => { showBefore = v; draw(); };
+$('before').onpointerdown = e => { $('before').setPointerCapture(e.pointerId); peek(true); };
+for (const ev of ['pointerup', 'pointercancel', 'blur']) $('before').addEventListener(ev, () => peek(false));
+$('before').onkeydown = e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); peek(true); } };
+$('before').onkeyup = () => peek(false);
+
+function exportBlob(type) {
+  const p = eng.photo(full, softOf(full));
+  try {
+    const out = document.createElement('canvas'); paint(out, p, cur, strength/100);
+    if (type === 'image/jpeg') { const x = out.getContext('2d'); x.globalCompositeOperation = 'destination-over'; x.fillStyle = '#fff'; x.fillRect(0, 0, out.width, out.height); }
+    return new Promise((ok, no) => out.toBlob(b => b ? ok(b) : no(Error('저장할 사진을 만들지 못했습니다. 더 작은 사진으로 해보세요.')), type, .93));
+  } finally { eng.free(p); }
+}
+$('save').onclick = async () => {
+  $('save').disabled = true; say('저장할 사진을 만드는 중…');
+  try {
+    const type = $('fmt').value, blob = await exportBlob(type), a = document.createElement('a');
+    const label = picked.startsWith('mine:') ? mine[+picked.slice(5)]?.name ?? '필터' : picked;
+    a.href = URL.createObjectURL(blob); a.download = `${fileName}_${label.replace(/[\\/:*?"<>|]/g, '')}.${type === 'image/png' ? 'png' : 'jpg'}`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    say(`저장했습니다 (${full.width} × ${full.height}, ${(blob.size/1e6).toFixed(1)}MB)`);
+  } catch (e) { say(e.message); }
+  $('save').disabled = false;
+};
+
+$('keep').onclick = () => {
+  const name = prompt('프리셋 이름', '내 프리셋 ' + (mine.length + 1))?.trim(); if (!name) return;
+  mine.push({ name, s: structuredClone(cur) }); picked = 'mine:' + (mine.length - 1); tab = cur.bw ? 'bw' : 'color';
+  say(store() ? `"${name}" 프리셋을 저장했습니다. 이 브라우저에만 보관됩니다.` : '브라우저 저장 공간을 쓸 수 없어, 페이지를 닫으면 프리셋이 사라집니다.'); buildPresets();
+};
+$('drop-mine').onclick = () => {
+  const i = +picked.slice(5); if (!mine[i] || !confirm(`"${mine[i].name}" 프리셋을 삭제할까요?`)) return;
+  mine.splice(i, 1); store(); history = []; $('undo').disabled = true; picked = ''; buildPresets();
+};
+async function importXmp(files) {
+  const ok = [], bad = [], notes = [];
+  for (const f of files) {
+    try { const r = readXmp(await f.text(), f.name.replace(/\.xmp$/i, '')); mine.push({ name: r.name, s: r.s }); ok.push(r.name); if (r.skipped.length) notes.push(`${r.name}: ${r.skipped.join(', ')}`); }
+    catch (e) { bad.push(`${f.name}: ${e.message}`); }
+  }
+  if (ok.length) { store(); remember(); picked = 'mine:' + (mine.length - 1); cur = structuredClone(mine.at(-1).s); strength = 100; tab = cur.bw ? 'bw' : 'color'; buildPresets(); draw(); }
+  say([ok.length && `프리셋 ${ok.length}개를 불러왔습니다.`, notes.length && `적용하지 못한 항목 → ${notes.join(' / ')}`, bad.length && `불러오지 못함 → ${bad.join(' / ')}`].filter(Boolean).join(' · '));
+}
+$('xmp').onchange = e => { importXmp([...e.target.files]); e.target.value = ''; };
+
+$('file').onchange = e => { open(e.target.files[0]); e.target.value = ''; };
+addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('on'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) $('drop').classList.remove('on'); });
+addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('on');
+  const fs = [...e.dataTransfer.files], x = fs.filter(f => /\.xmp$/i.test(f.name));
+  if (x.length) { if (prev) importXmp(x); else say('사진을 먼저 넣은 뒤 프리셋을 불러와 주세요.'); } else open(fs.find(f => f.type.startsWith('image/')) ?? fs[0]); });
+addEventListener('paste', e => { const f = [...e.clipboardData.files].find(f => f.type.startsWith('image/')); if (f) open(f); });
+}
+</script>
+</body>
+</html>
