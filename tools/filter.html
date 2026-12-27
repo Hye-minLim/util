@@ -37,6 +37,10 @@ main { max-width: 960px; }
 #main-slider label { display: grid; grid-template-columns: 1fr auto; }
 #main-slider input { grid-column: 1 / -1; width: 100%; height: 24px; margin: 0; accent-color: #2b3a55; }
 #stamp-date { min-height: 40px; font: inherit; padding: 4px 8px; }
+h2 { font-size: 1em; margin: 16px 0 8px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 12px; }
+.fields label { font-size: .9em; } .fields input { display: block; width: 100%; min-height: 40px; margin-top: 3px; padding: 6px 10px; font: inherit; font-size: 16px; border: 1px solid #bbc; border-radius: 6px; }
+.check { display: block; margin: 10px 0; }
 details { margin: 12px 0; } summary { cursor: pointer; padding: 8px 0; font-weight: bold; }
 .tabs { display: flex; margin: 16px 0 10px; }
 .tabs button { flex: 1; max-width: 160px; padding: 0 4px; min-height: 44px; font: inherit; border: 1px solid #2b3a55; background: #fff; color: #2b3a55; }
@@ -69,6 +73,20 @@ details { margin: 12px 0; } summary { cursor: pointer; padding: 8px 0; font-weig
     <div class="row">
       <label><input type="checkbox" id="stamp"> 사진에 날짜 표시</label>
       <input type="date" id="stamp-date" aria-label="표시할 날짜" hidden>
+    </div>
+    <h2>테두리 · 워터마크</h2>
+    <div id="fr-style" class="subs" role="group" aria-label="테두리 모양"></div>
+    <div id="fr-opts" hidden>
+      <div id="fr-theme" class="subs" role="group" aria-label="테두리 색"></div>
+      <div class="fields">
+        <label>카메라<input id="fr-camera" maxlength="60" placeholder="예: X-T5"></label>
+        <label>촬영 정보<input id="fr-params" maxlength="80" placeholder="예: 23mm f/2 1/250s ISO 200"></label>
+        <label>날짜<input id="fr-date" maxlength="40" placeholder="예: 2026.12.27"></label>
+        <label>장소<input id="fr-place" maxlength="60" placeholder="예: 제주 성산일출봉"></label>
+        <label>이름·문구<input id="fr-sign" maxlength="60" placeholder="예: Photo by 홍길동"></label>
+      </div>
+      <label class="check"><input type="checkbox" id="fr-filter" checked> 필터 이름 넣기</label>
+      <p id="fr-note" class="note" hidden>이 사진에는 카메라 정보가 없습니다. 필요하면 직접 입력하세요. 비워 두면 표시하지 않습니다.</p>
     </div>
     <details>
       <summary>세부 조절 · 내 프리셋</summary>
@@ -438,6 +456,9 @@ async function open(file) {
     prev = eng.photo(fit(full, 1600), soft); thumb = eng.photo(fit(full, 240), soft);
     fileName = (file.name || 'photo').replace(/\.[^.]+$/, '');
     $('stamp-date').value = await shotDate(file);
+    const info = await shotInfo(file); for (const k in info) $('fr-' + k).value = info[k];
+    $('fr-place').value = '';
+    syncFrame();
     $('app').hidden = false; history = []; $('undo').disabled = true;
     say(`${W} × ${H}` + (full.width < W ? ` (사진이 커서 ${full.width} × ${full.height}로 줄였습니다)` : ''));
     buildPresets(); draw();
@@ -462,12 +483,139 @@ async function shotDate(file) {
   const all = [...t.matchAll(/((?:19|20)\d\d):(0[1-9]|1[0-2]):(0[1-9]|[12]\d|3[01]) \d\d:\d\d:\d\d/g)].map(m => `${m[1]}-${m[2]}-${m[3]}`).sort();
   return all[0] || iso(new Date(file.lastModified || Date.now()));
 }
+// ── 테두리·워터마크 ──────────────────────────────────────────────────────
+// 사진 속 촬영 정보(EXIF) 읽기. JPG·HEIC 모두 'Exif' 표시 뒤에 같은 구조가 들어 있음
+async function shotInfo(file) {
+  const out = { camera: '', params: '', date: '' };
+  try {
+    const v = new DataView(await file.slice(0, 1 << 20).arrayBuffer()), n = v.byteLength; let o = -1, le = false;
+    for (let i = 0; i < n - 14; i++) if (v.getUint32(i) === 0x45786966 && v.getUint16(i+4) === 0) {
+      const b = v.getUint32(i+6); if (b === 0x49492a00 || b === 0x4d4d002a) { o = i+6; le = b === 0x49492a00; break; }
+    }
+    if (o < 0) return out;
+    const SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
+    const ifd = at => {
+      const t = {}, c = v.getUint16(o+at, le);
+      for (let i = 0; i < Math.min(c, 200); i++) {
+        const e = o+at+2+i*12, tag = v.getUint16(e, le), type = v.getUint16(e+2, le), cnt = v.getUint32(e+4, le), len = (SIZE[type] || 1)*cnt;
+        const d = len > 4 ? o+v.getUint32(e+8, le) : e+8; if (len > 4000 || d+len > n) continue;
+        if (type === 2) { let x = ''; for (let k = 0; k < cnt; k++) { const ch = v.getUint8(d+k); if (!ch) break; x += String.fromCharCode(ch); } t[tag] = x.trim(); }
+        else if (type === 3) t[tag] = v.getUint16(d, le); else if (type === 4) t[tag] = v.getUint32(d, le);
+        else if (type === 5) t[tag] = v.getUint32(d, le)/v.getUint32(d+4, le);
+      }
+      return t;
+    };
+    const a = ifd(v.getUint32(o+4, le)), x = a[0x8769] ? ifd(a[0x8769]) : {}, num = q => Number.isFinite(q) && q > 0;
+    const make = a[0x10f] || '', model = a[0x110] || '';
+    out.camera = make && !model.toLowerCase().startsWith(make.split(' ')[0].toLowerCase()) ? `${make} ${model}`.trim() : model;
+    const ex = x[0x829a];
+    out.params = [num(x[0x920a]) && `${+x[0x920a].toFixed(x[0x920a] < 10 ? 1 : 0)}mm`, num(x[0x829d]) && `f/${+x[0x829d].toFixed(1)}`,
+      num(ex) && (ex < .3 ? `1/${Math.round(1/ex)}s` : `${+ex.toFixed(1)}s`), num(x[0x8827]) && `ISO ${x[0x8827]}`].filter(Boolean).join('  ');
+    const d = /^(\d{4}):(\d\d):(\d\d) (\d\d:\d\d)/.exec(x[0x9003] || ''); if (d && +d[1]) out.date = `${d[1]}.${d[2]}.${d[3]} ${d[4]}`;
+  } catch { /* 정보가 깨진 사진은 빈칸으로 둠 */ }
+  return out;
+}
+const FRAMES = { none: '없음', bar: '정보 바', info: '액자', square: '정사각형', r45: '4:5', r916: '9:16', thin: '얇은 테두리', polaroid: '폴라로이드', film: '필름 스트립', text: '글자만', sign: '손글씨 서명', recipe: '레시피 카드' };
+const THEMES = { white: ['흰색', '#ffffff', '#161616', '#808080'], black: ['검정', '#0f0f0f', '#f2f2f2', '#9a9a9a'], cream: ['크림', '#f4ecdc', '#3a2f22', '#8a7b64'], blur: ['사진 흐림', '#222222', '#ffffff', 'rgba(255,255,255,.8)'] };
+const FKEY = 'util.filter.frame', fr = { style: 'none', theme: 'white' };
+try {
+  const f = JSON.parse(localStorage.getItem(FKEY) || '{}');
+  if (Object.hasOwn(FRAMES, f.style)) fr.style = f.style; if (Object.hasOwn(THEMES, f.theme)) fr.theme = f.theme;
+  if (typeof f.sign === 'string') $('fr-sign').value = f.sign; if (f.filter === false) $('fr-filter').checked = false;
+} catch { /* 기본값 사용 */ }
+const label = () => picked.startsWith('mine:') ? mine[+picked.slice(5)]?.name ?? '' : picked;
+
+function frame(cv, saving = false) {
+  if (fr.style === 'none') return;
+  const st = fr.style, w = cv.width, h = cv.height, m = Math.min(w, h), [, bg, ink, dim] = THEMES[fr.theme];
+  const val = id => $('fr-' + id).value.trim(), cam = val('camera'), par = val('params'), date = val('date'), sign = val('sign'), place = val('place'), when = [date, place].filter(Boolean).join('  ·  ');
+  const film = $('fr-filter').checked && picked !== '원본' ? label() : '', join = (...a) => a.filter(Boolean).join('  ·  ');
+  let l = 0, t = 0, r = 0, b = 0;
+  if (st === 'bar') b = m*.12;
+  if (st === 'info') { l = t = r = m*.05; b = m*.18; }
+  if (st === 'thin') l = t = r = b = m*.045;
+  if (st === 'polaroid') { l = t = r = m*.06; b = m*.24; }
+  if (st === 'film') { t = b = m*.13; l = r = m*.02; }
+  const ratio = { square: 1, r45: 4/5, r916: 9/16 }[st];
+  if (ratio) { const X = Math.max(w + m*.1, (h + m*.3)*ratio); l = r = (X-w)/2; t = b = (X/ratio-h)/2; }
+  const rows = st !== 'recipe' ? [] : SLIDERS.map(([key, name]) => [name, key === 'strength' ? strength : cur[key], key])
+    .filter(([, v, key]) => key === 'strength' ? v < 100 : Math.abs(v) >= .01).map(([name, v, key]) => [name, key === 'strength' ? `${v}%` : (v > 0 ? '+' : '') + (key === 'exposure' ? v.toFixed(2) : Math.round(v))]);
+  const cols = w > h ? 4 : 3, line = m*.052;
+  if (st === 'recipe') { l = t = r = m*.05; b = m*.2 + Math.ceil(rows.length/cols)*line; }
+  const W = w+l+r, H = h+t+b, k = Math.min(1, Math.sqrt(80e6/(W*H)), 16000/Math.max(W, H));
+  const src = document.createElement('canvas'); src.width = w; src.height = h; src.getContext('2d').drawImage(cv, 0, 0);
+  cv.width = Math.round(W*k); cv.height = Math.round(H*k);
+  const x = cv.getContext('2d'); x.scale(cv.width/W, cv.height/H); x.imageSmoothingQuality = 'high';
+  x.fillStyle = st === 'film' ? '#0b0a09' : bg; x.fillRect(0, 0, W, H);
+  if (fr.theme === 'blur' && !['film', 'text', 'sign'].includes(st)) {
+    const tiny = fit(src, 20), mid = document.createElement('canvas'); mid.width = tiny.width*12; mid.height = tiny.height*12;
+    const y = mid.getContext('2d'); y.imageSmoothingQuality = 'high'; y.drawImage(tiny, 0, 0, mid.width, mid.height);
+    const z = Math.max(W/w, H/h)*1.05; x.drawImage(mid, (W-w*z)/2, (H-h*z)/2, w*z, h*z); x.fillStyle = 'rgba(0,0,0,.38)'; x.fillRect(0, 0, W, H);
+  }
+  x.drawImage(src, l, t, w, h);
+  const put = (s, X, Y, size, color, bold, align, max) => {
+    if (!s) return;
+    const font = q => `${bold ? 600 : 400} ${q}px -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", sans-serif`;
+    x.font = font(size); const wide = x.measureText(s).width; if (wide > max) x.font = font(size*max/wide);
+    x.fillStyle = color; x.textAlign = align; x.textBaseline = 'middle'; x.fillText(s, X, Y);
+  };
+  const two = (cy, A, B, size, max) => { put(A, W/2, B ? cy-size*.78 : cy, size, ink, true, 'center', max); put(B, W/2, A ? cy+size*.78 : cy, size*.72, dim, false, 'center', max); };
+  if (st === 'bar') {
+    const cy = h+b/2, q = m*.032, pad = m*.045, half = W/2-pad*1.5, head = cam || sign || film;
+    const L2 = when, R1 = par, R2 = join(film !== head && film, sign !== head && sign);
+    put(head, pad, L2 ? cy-q*.75 : cy, q, ink, true, 'left', half); put(L2, pad, head ? cy+q*.75 : cy, q*.72, dim, false, 'left', half);
+    put(R1, W-pad, R2 ? cy-q*.75 : cy, q, ink, true, 'right', half); put(R2, W-pad, R1 ? cy+q*.75 : cy, q*.72, dim, false, 'right', half);
+  }
+  if (st === 'info') two(t+h+b/2, join(cam, film), join(par, when, sign), m*.034, W*.9);
+  if (ratio) two(t+h+Math.min(b/2, W*.09), join(cam, film), join(par, when, sign), Math.min(W*.03, b*.24), W*.9);
+  if (st === 'recipe') {
+    const y0 = t+h+m*.065, cw = w/cols;
+    put(film || '직접 조절', l, y0, m*.042, ink, true, 'left', w*.55); put(cam, l+w, y0, m*.028, dim, false, 'right', w*.4);
+    x.fillStyle = dim; x.globalAlpha = .4; x.fillRect(l, y0+m*.035, w, Math.max(1, m*.0015)); x.globalAlpha = 1;
+    rows.forEach(([name, v], i) => { const X = l+(i%cols)*cw, Y = y0+m*.07+Math.floor(i/cols)*line; put(name, X, Y, m*.025, dim, false, 'left', cw*.55); put(v, X+cw*.86, Y, m*.027, ink, true, 'right', cw*.28); });
+    put(join(par, when, sign), l, H-m*.035, m*.024, dim, false, 'left', w);
+  }
+  if (st === 'sign') {
+    x.shadowColor = 'rgba(0,0,0,.6)'; x.shadowBlur = m*.02*k; x.fillStyle = '#fff'; x.textAlign = 'center'; x.textBaseline = 'middle';
+    const f = q => `${q}px "Snell Roundhand", "Segoe Script", "Nanum Pen Script", "Apple Chancery", cursive`, s = sign || '이름·문구를 입력하세요';
+    x.font = f(m*.085); const wide = x.measureText(s).width; if (wide > W*.8) x.font = f(m*.085*W*.8/wide);
+    if (sign || !saving) x.fillText(s, W/2, H*.5); x.shadowColor = 'transparent';
+  }
+  if (st === 'polaroid') two(t+h+b/2, sign || film || cam, join(sign && film, (sign || film) && cam, par, when), m*.046, W*.86);
+  if (st === 'film') {
+    const gap = m*.085, n = Math.floor(W/gap), off = (W-n*gap)/2;
+    x.fillStyle = '#f3efe4';
+    for (let i = 0; i < n; i++) for (const Y of [m*.018, H-m*.018-m*.055]) { x.beginPath(); x.roundRect(off+i*gap+gap*.25, Y, gap*.5, m*.055, m*.01); x.fill(); }
+    put(join(film, cam), l+m*.02, H-b+m*.027, m*.026, '#ff9a3c', true, 'left', W*.46); put(join(par, when, sign), W-r-m*.02, H-b+m*.027, m*.026, '#ff9a3c', false, 'right', W*.46);
+  }
+  if (st === 'text' && (cam || film || par || when || sign)) {
+    const g = x.createLinearGradient(0, H-m*.24, 0, H); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,.5)'); x.fillStyle = g; x.fillRect(0, H-m*.24, W, m*.24);
+    x.shadowColor = 'rgba(0,0,0,.75)'; x.shadowBlur = m*.014*k; const q = m*.036, A = join(cam, film), B = join(par, when, sign);
+    put(A, W/2, H-m*.05-(B ? q*1.5 : 0), q, '#fff', true, 'center', W*.9); put(B, W/2, H-m*.05, q*.75, '#fff', false, 'center', W*.9); x.shadowColor = 'transparent';
+  }
+}
+function syncFrame() {
+  for (const [id, key] of [['fr-style', 'style'], ['fr-theme', 'theme']]) for (const b of $(id).children) b.setAttribute('aria-pressed', b.dataset.v === fr[key]);
+  $('fr-opts').hidden = fr.style === 'none'; $('fr-theme').hidden = ['film', 'text', 'sign'].includes(fr.style);
+  for (const e of $('fr-opts').querySelectorAll('.fields, .check')) e.hidden = fr.style === 'thin';
+  $('fr-note').hidden = fr.style === 'thin' || !!($('fr-camera').value || $('fr-params').value);
+}
+function changeFrame() {
+  try { localStorage.setItem(FKEY, JSON.stringify({ ...fr, sign: $('fr-sign').value, filter: $('fr-filter').checked })); } catch { /* 저장 못 해도 동작은 함 */ }
+  syncFrame(); draw();
+}
+for (const [id, key, list] of [['fr-style', 'style', Object.entries(FRAMES)], ['fr-theme', 'theme', Object.entries(THEMES).map(([k, v]) => [k, v[0]])]])
+  for (const [v, name] of list) { const b = document.createElement('button'); b.textContent = name; b.dataset.v = v; b.onclick = () => { fr[key] = v; changeFrame(); }; $(id).append(b); }
+for (const id of ['camera', 'params', 'date', 'place', 'sign']) $('fr-' + id).oninput = changeFrame;
+$('fr-filter').onchange = changeFrame;
+syncFrame();
+
 $('stamp').onchange = () => { $('stamp-date').hidden = !$('stamp').checked; draw(); };
 $('stamp-date').onchange = () => draw();
 
 function draw() {
   if (queued || !prev) return; queued = true;
-  requestAnimationFrame(() => { queued = false; try { paint($('view'), prev, cur, showBefore ? 0 : strength/100); if (!showBefore) stamp($('view')); } catch (e) { say(e.message); } });
+  requestAnimationFrame(() => { queued = false; try { paint($('view'), prev, cur, showBefore ? 0 : strength/100); if (!showBefore) stamp($('view')); frame($('view')); } catch (e) { say(e.message); } });
 }
 
 // 즐겨찾기: 기본 필터는 이름으로, 내 프리셋은 프리셋 자체에 표시해 둠
@@ -536,10 +684,11 @@ for (const ev of ['pointerup', 'pointercancel', 'blur']) $('before').addEventLis
 $('before').onkeydown = e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); peek(true); } };
 $('before').onkeyup = () => peek(false);
 
+let saved = '';
 function exportBlob(type) {
   const p = eng.photo(full, softOf(full));
   try {
-    const out = document.createElement('canvas'); paint(out, p, cur, strength/100); stamp(out);
+    const out = document.createElement('canvas'); paint(out, p, cur, strength/100); stamp(out); frame(out, true); saved = `${out.width} × ${out.height}`;
     if (type === 'image/jpeg') { const x = out.getContext('2d'); x.globalCompositeOperation = 'destination-over'; x.fillStyle = '#fff'; x.fillRect(0, 0, out.width, out.height); }
     return new Promise((ok, no) => out.toBlob(b => b ? ok(b) : no(Error('저장할 사진을 만들지 못했습니다. 더 작은 사진으로 해보세요.')), type, .93));
   } finally { eng.free(p); }
@@ -548,10 +697,9 @@ $('save').onclick = async () => {
   $('save').disabled = true; say('저장할 사진을 만드는 중…');
   try {
     const type = $('fmt').value, blob = await exportBlob(type), a = document.createElement('a');
-    const label = picked.startsWith('mine:') ? mine[+picked.slice(5)]?.name ?? '필터' : picked;
-    a.href = URL.createObjectURL(blob); a.download = `${fileName}_${label.replace(/[\\/:*?"<>|]/g, '')}.${type === 'image/png' ? 'png' : 'jpg'}`; a.click();
+    a.href = URL.createObjectURL(blob); a.download = `${fileName}_${(label() || '필터').replace(/[\\/:*?"<>|]/g, '')}.${type === 'image/png' ? 'png' : 'jpg'}`; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    say(`저장했습니다 (${full.width} × ${full.height}, ${(blob.size/1e6).toFixed(1)}MB)`);
+    say(`저장했습니다 (${saved}, ${(blob.size/1e6).toFixed(1)}MB)`);
   } catch (e) { say(e.message); }
   $('save').disabled = false;
 };
