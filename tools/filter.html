@@ -32,7 +32,7 @@ main { max-width: 960px; }
 details { margin: 12px 0; } summary { cursor: pointer; padding: 8px 0; font-weight: bold; }
 .tabs { display: flex; margin: 16px 0 10px; }
 .tabs button { flex: 1; max-width: 180px; min-height: 44px; font: inherit; border: 1px solid #2b3a55; background: #fff; color: #2b3a55; }
-.tabs button:first-child { border-radius: 8px 0 0 8px; } .tabs button:last-child { border-radius: 0 8px 8px 0; border-left: 0; }
+.tabs button:first-child { border-radius: 8px 0 0 8px; } .tabs button:last-child { border-radius: 0 8px 8px 0; } .tabs button + button { border-left: 0; }
 .tabs button[aria-pressed=true] { background: #2b3a55; color: #fff; font-weight: bold; }
 </style>
 </head>
@@ -53,8 +53,9 @@ details { margin: 12px 0; } summary { cursor: pointer; padding: 8px 0; font-weig
       <select id="fmt" aria-label="저장 형식"><option value="image/jpeg">JPG</option><option value="image/png">PNG</option></select>
       <button id="save" class="main">사진 저장</button>
     </div>
-    <div class="tabs" role="group" aria-label="필터 종류"><button id="tab-color">컬러</button><button id="tab-bw">흑백</button></div>
+    <div class="tabs" role="group" aria-label="필터 종류"><button id="tab-color">컬러</button><button id="tab-bw">흑백</button><button id="tab-fuji">후지필름</button></div>
     <div id="presets" class="presets"></div>
+    <p id="fuji-note" class="note" hidden>후지필름 필름 시뮬레이션의 특징을 참고해 비슷하게 만든 효과입니다. 카메라 결과와 똑같지 않으며, FUJIFILM과 관련이 없습니다.</p>
     <div id="main-slider" class="row"></div>
     <details>
       <summary>세부 조절 · 내 프리셋</summary>
@@ -77,6 +78,7 @@ const ZERO = { exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, b
   vibrance: 0, saturation: 0, clarity: 0, vignette: 0, grain: 0, bw: 0,
   shHue: 0, shSat: 0, hiHue: 0, hiSat: 0, balance: 0,
   hue: [0,0,0,0,0,0,0,0], sat: [0,0,0,0,0,0,0,0], lum: [0,0,0,0,0,0,0,0], // 빨강 주황 노랑 초록 청록 파랑 보라 자홍
+  mix: [.2126, .7152, .0722],                                             // 흑백으로 바꿀 때 빨강·초록·파랑 비율 (컬러 렌즈 필터 효과)
   curve: null, curveR: null, curveG: null, curveB: null };              // [[입력,출력], …] 0~255
 const make = p => ({ ...structuredClone(ZERO), ...structuredClone(p) });
 const FADE = [[0,28],[64,72],[190,196],[255,246]];
@@ -113,6 +115,29 @@ const BUILTIN = {
     ['세피아', { bw: 1, contrast: 6, shHue: 32, shSat: 34, hiHue: 42, hiSat: 30, curve: FADE, vignette: -14 }],
     ['차가운 흑백', { bw: 1, contrast: 14, shHue: 215, shSat: 28, hiHue: 205, hiSat: 10 }],
   ],
+  // 후지필름 필름 시뮬레이션 20종 (X-Trans V 기준). 공개된 특징을 참고한 근사값
+  fuji: [
+    ['Provia', { contrast: 10, vibrance: 10, shadows: 4 }],
+    ['Velvia', { contrast: 26, highlights: -8, blacks: -8, vibrance: 30, saturation: 14, hue: [0,0,-4,4,0,6,0,0], sat: [8,4,6,14,8,14,6,6], lum: [-4,0,0,-8,-4,-14,0,0] }],
+    ['Astia', { contrast: -4, highlights: -16, shadows: 14, vibrance: 14, temp: 2, tint: 3, sat: [-4,-8,0,8,6,12,0,0], lum: [4,10,4,0,0,-4,0,0] }],
+    ['Classic Chrome', { contrast: 10, highlights: -22, shadows: -6, saturation: -20, temp: -2, tint: -3, hue: [4,0,-10,-14,0,-14,-8,0], sat: [-10,-12,-16,-24,-6,-8,-24,-24], lum: [-8,0,-4,-10,-6,-16,0,0], curve: [[0,6],[64,56],[190,190],[255,248]] }],
+    ['Reala Ace', { contrast: 14, highlights: -10, vibrance: 4, saturation: -2, sat: [0,-4,0,-4,0,2,0,0], lum: [0,4,0,0,0,-6,0,0] }],
+    ['Pro Neg. Hi', { contrast: 10, highlights: -12, shadows: 4, saturation: -10, sat: [-4,-8,-4,-6,0,-4,0,0], lum: [2,6,2,0,0,0,0,0] }],
+    ['Pro Neg. Std', { contrast: -10, highlights: -18, shadows: 12, saturation: -14, sat: [-4,-8,-4,-6,0,-4,0,0], lum: [2,6,2,0,0,0,0,0], curve: [[0,8],[128,128],[255,248]] }],
+    ['Classic Negative', { contrast: 24, highlights: -14, shadows: -6, saturation: -16, hue: [10,-6,-14,26,6,-20,-10,0], sat: [6,-4,-18,-22,-8,-6,-20,-10], lum: [-8,2,-4,-14,-8,-14,0,0], shHue: 175, shSat: 9, hiHue: 22, hiSat: 14, curve: [[0,10],[64,58],[190,196],[255,248]] }],
+    ['Nostalgic Neg.', { contrast: 4, highlights: -24, shadows: 10, temp: 10, saturation: -4, hue: [6,2,-8,-10,0,-10,0,0], sat: [8,8,4,-14,-8,-14,0,0], lum: [-4,2,4,-6,0,-6,0,0], shHue: 20, shSat: 8, hiHue: 42, hiSat: 38, curve: [[0,10],[128,128],[255,246]] }],
+    ['Eterna', { contrast: -26, highlights: -24, shadows: 14, saturation: -26, hue: [0,0,-4,10,0,-6,0,0], sat: [-4,-4,-10,-12,0,-4,-8,-8], shHue: 195, shSat: 8, curve: [[0,16],[128,126],[255,238]] }],
+    ['Eterna Bleach Bypass', { contrast: 44, highlights: 6, blacks: -8, saturation: -62, clarity: 14, temp: -3 }],
+    ['Acros', { bw: 1, contrast: 16, highlights: -10, shadows: 6, clarity: 12, grain: 12 }],
+    ['Acros + Ye', { bw: 1, contrast: 20, highlights: -14, shadows: 4, clarity: 12, grain: 12, mix: [.36,.62,.02] }],
+    ['Acros + R', { bw: 1, contrast: 26, highlights: -14, clarity: 14, grain: 12, mix: [.68,.26,.06] }],
+    ['Acros + G', { bw: 1, contrast: 14, highlights: -10, shadows: 8, clarity: 10, grain: 12, mix: [.06,.88,.06] }],
+    ['Monochrome', { bw: 1, contrast: 4 }],
+    ['Monochrome + Ye', { bw: 1, contrast: 8, mix: [.36,.62,.02] }],
+    ['Monochrome + R', { bw: 1, contrast: 14, mix: [.68,.26,.06] }],
+    ['Monochrome + G', { bw: 1, contrast: 3, mix: [.06,.88,.06] }],
+    ['Sepia', { bw: 1, contrast: 2, shHue: 34, shSat: 44, hiHue: 40, hiSat: 40 }],
+  ],
 };
 
 const SLIDERS = [
@@ -130,7 +155,7 @@ in vec2 uv; out vec4 o;
 uniform sampler2D img, soft, lut;
 uniform vec2 size;
 uniform float strength, exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance, saturation, clarity, vignette, grain, bw, shSat, hiSat, balance;
-uniform vec3 shCol, hiCol;
+uniform vec3 shCol, hiCol, mixer;
 uniform float hue[8], sat[8], lum[8];
 const float C[9] = float[9](0., 30., 60., 120., 180., 240., 275., 315., 360.);
 float Y(vec3 c){ return dot(c, vec3(.2126, .7152, .0722)); }
@@ -173,7 +198,7 @@ void main(){
   // 생동감은 이미 진한 색을 덜 건드림
   float s = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
   c = mix(vec3(Y(c)), c, max(0., (1.+saturation)*(1.+vibrance*(1.-s)*.9)));
-  c = mix(c, vec3(Y(c)), bw);
+  c = mix(c, vec3(dot(c, mixer)), bw);
   // 색 보정(어두운 쪽/밝은 쪽 색 입히기)
   float M = clamp(Y(c) + balance*.25, 0., 1.);
   c += (shCol-Y(shCol))*shSat*.4*(1.-M)*(1.-M)*smoothstep(0., .15, M) + (hiCol-Y(hiCol))*hiSat*.4*M*M*(1.-.6*M);
@@ -223,7 +248,7 @@ class Engine {
     g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 256, 1, 0, g.RGBA, g.UNSIGNED_BYTE, d);
     for (const k of ['contrast','highlights','shadows','whites','blacks','temp','tint','vibrance','saturation','clarity','vignette','grain','shSat','hiSat','balance']) g.uniform1f(this.u(k), s[k]/100);
     g.uniform1f(this.u('exposure'), s.exposure); g.uniform1f(this.u('bw'), s.bw); g.uniform1f(this.u('strength'), strength);
-    g.uniform2f(this.u('size'), p.w, p.h);
+    g.uniform2f(this.u('size'), p.w, p.h); g.uniform3fv(this.u('mixer'), s.mix);
     g.uniform3fv(this.u('shCol'), hueRGB(s.shHue)); g.uniform3fv(this.u('hiCol'), hueRGB(s.hiHue));
     for (const k of ['hue','sat','lum']) g.uniform1fv(this.u(k), s[k].map(v => v/100));
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
@@ -328,7 +353,7 @@ function draw() {
 
 function buildPresets() {
   const root = $('presets'); root.textContent = '';
-  const own = mine.map((p, i) => [p.name, p.s, 'mine:' + i]).filter(p => !!p[1].bw === (tab === 'bw'));
+  const own = mine.map((p, i) => [p.name, p.s, 'mine:' + i]).filter(p => tab === (p[1].bw ? 'bw' : 'color'));
   for (const [name, p, id = name] of [...BUILTIN[tab], ...own]) {
     const b = document.createElement('button'), c = document.createElement('canvas'), t = document.createElement('span');
     t.textContent = name; b.title = name; b.dataset.id = id; b.append(c, t); root.append(b);
@@ -340,12 +365,14 @@ function buildPresets() {
 function showTab(t) { tab = t; buildPresets(); }
 $('tab-color').onclick = () => showTab('color');
 $('tab-bw').onclick = () => showTab('bw');
+$('tab-fuji').onclick = () => showTab('fuji');
 
 function remember() { history.push({ cur: structuredClone(cur), strength, picked }); if (history.length > 50) history.shift(); $('undo').disabled = false; }
 function sync() {
   for (const b of document.querySelectorAll('.presets button')) b.setAttribute('aria-pressed', b.dataset.id === picked);
   for (const [k] of SLIDERS) { const v = k === 'strength' ? strength : cur[k]; $('s-' + k).value = v; $('o-' + k).textContent = k === 'exposure' ? v.toFixed(2) : Math.round(v); }
-  for (const t of ['color', 'bw']) $('tab-' + t).setAttribute('aria-pressed', t === tab);
+  $('fuji-note').hidden = tab !== 'fuji';
+  for (const t of ['color', 'bw', 'fuji']) $('tab-' + t).setAttribute('aria-pressed', t === tab);
   $('drop-mine').hidden = !picked.startsWith('mine:');
 }
 
