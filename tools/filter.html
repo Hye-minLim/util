@@ -29,9 +29,10 @@ main { max-width: 960px; }
 #main-slider { max-width: 340px; font-size: .9em; }
 #main-slider label { display: grid; grid-template-columns: 1fr auto; }
 #main-slider input { grid-column: 1 / -1; width: 100%; height: 24px; margin: 0; accent-color: #2b3a55; }
+#stamp-date { min-height: 40px; font: inherit; padding: 4px 8px; }
 details { margin: 12px 0; } summary { cursor: pointer; padding: 8px 0; font-weight: bold; }
 .tabs { display: flex; margin: 16px 0 10px; }
-.tabs button { flex: 1; max-width: 180px; min-height: 44px; font: inherit; border: 1px solid #2b3a55; background: #fff; color: #2b3a55; }
+.tabs button { flex: 1; max-width: 160px; padding: 0 4px; min-height: 44px; font: inherit; border: 1px solid #2b3a55; background: #fff; color: #2b3a55; }
 .tabs button:first-child { border-radius: 8px 0 0 8px; } .tabs button:last-child { border-radius: 0 8px 8px 0; } .tabs button + button { border-left: 0; }
 .tabs button[aria-pressed=true] { background: #2b3a55; color: #fff; font-weight: bold; }
 </style>
@@ -53,10 +54,14 @@ details { margin: 12px 0; } summary { cursor: pointer; padding: 8px 0; font-weig
       <select id="fmt" aria-label="저장 형식"><option value="image/jpeg">JPG</option><option value="image/png">PNG</option></select>
       <button id="save" class="main">사진 저장</button>
     </div>
-    <div class="tabs" role="group" aria-label="필터 종류"><button id="tab-color">컬러</button><button id="tab-bw">흑백</button><button id="tab-fuji">후지필름</button></div>
+    <div class="tabs" role="group" aria-label="필터 종류"><button id="tab-color">컬러</button><button id="tab-bw">흑백</button><button id="tab-fuji">후지필름</button><button id="tab-film">필름</button></div>
     <div id="presets" class="presets"></div>
-    <p id="fuji-note" class="note" hidden>후지필름 필름 시뮬레이션의 특징을 참고해 비슷하게 만든 효과입니다. 카메라 결과와 똑같지 않으며, FUJIFILM과 관련이 없습니다.</p>
+    <p id="tab-note" class="note" hidden></p>
     <div id="main-slider" class="row"></div>
+    <div class="row">
+      <label><input type="checkbox" id="stamp"> 사진에 날짜 표시</label>
+      <input type="date" id="stamp-date" aria-label="표시할 날짜" hidden>
+    </div>
     <details>
       <summary>세부 조절 · 내 프리셋</summary>
       <div id="panel"></div>
@@ -137,6 +142,29 @@ const BUILTIN = {
     ['Monochrome + R', { bw: 1, contrast: 14, mix: [.68,.26,.06] }],
     ['Monochrome + G', { bw: 1, contrast: 3, mix: [.06,.88,.06] }],
     ['Sepia', { bw: 1, contrast: 2, shHue: 34, shSat: 44, hiHue: 40, hiSat: 40 }],
+  ],
+  // 옛 필름의 알려진 특징을 참고한 근사값
+  film: [
+    ['Gold 200', { contrast: 8, highlights: -14, shadows: 8, temp: 16, vibrance: 6, hue: [4,0,-6,-8,0,-6,0,0], sat: [6,6,8,-12,-4,-10,0,0], shHue: 30, shSat: 6, hiHue: 45, hiSat: 20, curve: [[0,12],[128,130],[255,248]], grain: 20 }],
+    ['ColorPlus 200', { contrast: 4, highlights: -12, shadows: 10, temp: 12, saturation: -10, sat: [8,0,0,-16,-6,-14,0,0], shHue: 20, shSat: 10, hiHue: 48, hiSat: 14, curve: [[0,18],[128,130],[255,244]], grain: 26 }],
+    ['UltraMax 400', { contrast: 18, highlights: -12, temp: 8, vibrance: 12, sat: [8,2,4,-4,0,6,0,0], lum: [-4,0,0,-6,0,-8,0,0], hiHue: 45, hiSat: 10, curve: [[0,8],[128,128],[255,250]], grain: 28 }],
+    ['Portra 400', { exposure: .12, contrast: -6, highlights: -24, shadows: 16, temp: 7, tint: 2, saturation: -10, hue: [2,-2,-4,8,0,-8,0,0], sat: [-6,-4,-10,-20,-6,-12,0,0], lum: [2,8,4,0,0,0,0,0], hiHue: 38, hiSat: 12, curve: [[0,12],[128,132],[255,248]], grain: 14 }],
+    ['Ektar 100', { contrast: 22, highlights: -8, vibrance: 22, saturation: 6, sat: [14,2,0,4,4,12,0,0], lum: [-6,0,0,-8,0,-12,0,0], grain: 6 }],
+    ['Kodachrome 64', { contrast: 26, highlights: -14, blacks: -4, temp: 5, saturation: -4, hue: [4,0,-4,6,0,4,0,0], sat: [14,2,4,-16,0,8,-10,-12], lum: [-10,0,-4,-16,-8,-18,0,0], hiHue: 40, hiSat: 10, grain: 12 }],
+    ['Superia 400', { contrast: 14, highlights: -10, temp: -4, tint: -7, vibrance: 6, hue: [0,0,-4,12,0,-6,0,0], sat: [4,-4,0,6,6,0,0,0], shHue: 150, shSat: 9, curve: [[0,10],[128,128],[255,250]], grain: 24 }],
+    ['Pro 400H', { exposure: .2, contrast: -8, highlights: -22, shadows: 18, temp: -4, saturation: -12, hue: [2,0,0,16,0,-6,0,0], sat: [-6,-6,-14,-22,0,-12,0,0], lum: [2,6,4,6,4,4,0,0], shHue: 175, shSat: 8, curve: [[0,14],[128,132],[255,250]], grain: 14 }],
+    ['Natura 1600', { exposure: .1, contrast: 6, shadows: 16, temp: -6, tint: -5, saturation: -8, shHue: 180, shSat: 10, curve: [[0,18],[128,130],[255,248]], grain: 46 }],
+    ['Vista 200', { contrast: 16, highlights: -10, temp: 4, tint: 5, vibrance: 14, sat: [16,4,0,-4,0,6,0,4], lum: [-4,0,0,-4,0,-6,0,0], grain: 22 }],
+    ['텅스텐 800', { contrast: 10, highlights: -16, shadows: 14, temp: -30, tint: 4, vibrance: 8, shHue: 205, shSat: 20, hiHue: 15, hiSat: 12, curve: [[0,12],[128,128],[255,248]], grain: 30 }],
+    ['60년대', { contrast: -10, temp: 18, saturation: -34, shHue: 20, shSat: 22, hiHue: 48, hiSat: 34, curve: [[0,34],[128,130],[255,234]], grain: 38, vignette: -30 }],
+    ['70년대', { contrast: -4, temp: 24, tint: 6, saturation: -16, hue: [6,4,-8,-14,0,0,0,0], shHue: 10, shSat: 18, hiHue: 40, hiSat: 34, curve: [[0,26],[128,130],[255,240]], grain: 30, vignette: -20 }],
+    ['80년대', { contrast: 12, tint: 12, temp: 2, vibrance: 12, shHue: 260, shSat: 18, hiHue: 340, hiSat: 12, curve: [[0,18],[128,130],[255,246]], grain: 26, vignette: -12 }],
+    ['90년대', { exposure: .1, contrast: 14, temp: -6, tint: -6, saturation: -8, shHue: 165, shSat: 16, hiHue: 55, hiSat: 10, curve: [[0,16],[128,128],[255,250]], grain: 26, vignette: -10 }],
+    ['토이 카메라', { contrast: 34, saturation: 18, vibrance: 14, shHue: 200, shSat: 26, hiHue: 52, hiSat: 24, vignette: -58, grain: 26 }],
+    ['웨딩 화이트', { exposure: .35, contrast: -10, highlights: -26, shadows: 26, whites: 10, temp: 3, saturation: -12, clarity: -14, lum: [6,12,8,8,0,4,0,0], curve: [[0,16],[128,134],[255,252]] }],
+    ['Tri-X 400', { bw: 1, contrast: 30, highlights: -8, blacks: -6, clarity: 18, grain: 46 }],
+    ['T-Max 100', { bw: 1, contrast: 14, highlights: -14, shadows: 10, clarity: 16, grain: 8 }],
+    ['HP5 400', { bw: 1, contrast: 4, highlights: -16, shadows: 14, curve: [[0,12],[128,128],[255,248]], grain: 36 }],
   ],
 };
 
@@ -339,6 +367,7 @@ async function open(file) {
     const soft = softOf(full);
     prev = eng.photo(fit(full, 1600), soft); thumb = eng.photo(fit(full, 240), soft);
     fileName = (file.name || 'photo').replace(/\.[^.]+$/, '');
+    $('stamp-date').value = await shotDate(file);
     $('app').hidden = false; history = []; $('undo').disabled = true;
     say(`${W} × ${H}` + (full.width < W ? ` (사진이 커서 ${full.width} × ${full.height}로 줄였습니다)` : ''));
     buildPresets(); draw();
@@ -346,9 +375,29 @@ async function open(file) {
 }
 
 function paint(cv, p, s, k) { const r = eng.draw(p, s, k); cv.width = p.w; cv.height = p.h; cv.getContext('2d').drawImage(r, 0, 0); }
+// 필름 카메라처럼 오른쪽 아래에 주황색 날짜를 찍음 (크기는 사진에 비례)
+function stamp(cv) {
+  const d = $('stamp-date').value; if (!$('stamp').checked || !d) return;
+  const x = cv.getContext('2d'), m = Math.min(cv.width, cv.height), [y, mo, da] = d.split('-');
+  x.save();
+  x.font = `bold ${m*.042}px "Courier New", Menlo, Consolas, monospace`; x.textAlign = 'right'; x.textBaseline = 'alphabetic';
+  x.shadowColor = 'rgba(255,70,0,.9)'; x.shadowBlur = m*.012; x.fillStyle = '#ff9a3c';
+  x.fillText(`'${y.slice(-2)} ${+mo} ${+da}`, cv.width - m*.055, cv.height - m*.055);
+  x.restore();
+}
+const iso = d => [d.getFullYear(), String(d.getMonth()+1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+// 사진 속 촬영 날짜(EXIF)를 쓰고, 없으면 파일 날짜를 씀
+async function shotDate(file) {
+  const t = new TextDecoder('latin1').decode(await file.slice(0, 131072).arrayBuffer());
+  const all = [...t.matchAll(/((?:19|20)\d\d):(0[1-9]|1[0-2]):(0[1-9]|[12]\d|3[01]) \d\d:\d\d:\d\d/g)].map(m => `${m[1]}-${m[2]}-${m[3]}`).sort();
+  return all[0] || iso(new Date(file.lastModified || Date.now()));
+}
+$('stamp').onchange = () => { $('stamp-date').hidden = !$('stamp').checked; draw(); };
+$('stamp-date').onchange = () => draw();
+
 function draw() {
   if (queued || !prev) return; queued = true;
-  requestAnimationFrame(() => { queued = false; try { paint($('view'), prev, cur, showBefore ? 0 : strength/100); } catch (e) { say(e.message); } });
+  requestAnimationFrame(() => { queued = false; try { paint($('view'), prev, cur, showBefore ? 0 : strength/100); if (!showBefore) stamp($('view')); } catch (e) { say(e.message); } });
 }
 
 function buildPresets() {
@@ -362,17 +411,19 @@ function buildPresets() {
   }
   sync();
 }
+const NOTE = {
+  fuji: '후지필름 필름 시뮬레이션의 특징을 참고해 비슷하게 만든 효과입니다. 카메라 결과와 똑같지 않으며, FUJIFILM과 관련이 없습니다.',
+  film: '옛 필름의 특징을 참고해 비슷하게 만든 효과입니다. 실제 필름 결과와 똑같지 않으며, 필름 제조사와 관련이 없습니다.',
+};
 function showTab(t) { tab = t; buildPresets(); }
-$('tab-color').onclick = () => showTab('color');
-$('tab-bw').onclick = () => showTab('bw');
-$('tab-fuji').onclick = () => showTab('fuji');
+for (const t of Object.keys(BUILTIN)) $('tab-' + t).onclick = () => showTab(t);
 
 function remember() { history.push({ cur: structuredClone(cur), strength, picked }); if (history.length > 50) history.shift(); $('undo').disabled = false; }
 function sync() {
   for (const b of document.querySelectorAll('.presets button')) b.setAttribute('aria-pressed', b.dataset.id === picked);
   for (const [k] of SLIDERS) { const v = k === 'strength' ? strength : cur[k]; $('s-' + k).value = v; $('o-' + k).textContent = k === 'exposure' ? v.toFixed(2) : Math.round(v); }
-  $('fuji-note').hidden = tab !== 'fuji';
-  for (const t of ['color', 'bw', 'fuji']) $('tab-' + t).setAttribute('aria-pressed', t === tab);
+  $('tab-note').hidden = !NOTE[tab]; $('tab-note').textContent = NOTE[tab] || '';
+  for (const t of Object.keys(BUILTIN)) $('tab-' + t).setAttribute('aria-pressed', t === tab);
   $('drop-mine').hidden = !picked.startsWith('mine:');
 }
 
@@ -396,7 +447,7 @@ $('before').onkeyup = () => peek(false);
 function exportBlob(type) {
   const p = eng.photo(full, softOf(full));
   try {
-    const out = document.createElement('canvas'); paint(out, p, cur, strength/100);
+    const out = document.createElement('canvas'); paint(out, p, cur, strength/100); stamp(out);
     if (type === 'image/jpeg') { const x = out.getContext('2d'); x.globalCompositeOperation = 'destination-over'; x.fillStyle = '#fff'; x.fillRect(0, 0, out.width, out.height); }
     return new Promise((ok, no) => out.toBlob(b => b ? ok(b) : no(Error('저장할 사진을 만들지 못했습니다. 더 작은 사진으로 해보세요.')), type, .93));
   } finally { eng.free(p); }
