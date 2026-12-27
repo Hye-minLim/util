@@ -19,8 +19,12 @@ main { max-width: 960px; }
 .subs button { min-height: 40px; padding: 6px 14px; font: inherit; border: 1px solid #bbc; border-radius: 20px; background: #fff; }
 .subs button[aria-pressed=true] { background: #dfe6f5; border-color: #2b3a55; font-weight: bold; }
 .presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
-.presets button { padding: 0 0 6px; border: 2px solid transparent; border-radius: 8px; background: #fff; font: inherit; font-size: .85em; overflow: hidden; position: relative; }
-.presets button[aria-pressed=true] { border-color: #2b3a55; box-shadow: 0 0 0 1px #2b3a55; font-weight: bold; }
+.presets .pick { padding: 0 0 6px; border: 2px solid transparent; border-radius: 8px; background: #fff; font: inherit; font-size: .85em; overflow: hidden; position: relative; }
+.cell { position: relative; }
+.cell .pick { width: 100%; height: 100%; }
+.cell .star { position: absolute; top: 2px; right: 2px; width: 40px; height: 40px; padding: 0 0 6px 6px; border: 0; background: none; font-size: 22px; line-height: 1; color: #fff; text-shadow: 0 0 3px #000, 0 0 2px #000; }
+.cell .star[aria-pressed=true] { color: #ffd23d; }
+.presets .pick[aria-pressed=true] { border-color: #2b3a55; box-shadow: 0 0 0 1px #2b3a55; font-weight: bold; }
 .presets canvas { display: block; width: 100%; height: 78px; object-fit: cover; margin-bottom: 5px; }
 .presets span { display: block; padding: 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #panel { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px; }
@@ -57,7 +61,7 @@ details { margin: 12px 0; } summary { cursor: pointer; padding: 8px 0; font-weig
       <select id="fmt" aria-label="저장 형식"><option value="image/jpeg">JPG</option><option value="image/png">PNG</option></select>
       <button id="save" class="main">사진 저장</button>
     </div>
-    <div class="tabs" role="group" aria-label="필터 종류"><button id="tab-color">컬러</button><button id="tab-bw">흑백</button><button id="tab-fuji">후지필름</button><button id="tab-film">필름</button></div>
+    <div class="tabs" role="group" aria-label="필터 종류"><button id="tab-color">컬러</button><button id="tab-bw">흑백</button><button id="tab-fuji">후지필름</button><button id="tab-film">필름</button><button id="tab-fav">즐겨찾기</button></div>
     <div id="subs" class="subs" role="group" aria-label="필름 종류" hidden></div>
     <div id="presets" class="presets"></div>
     <p id="tab-note" class="note" hidden></p>
@@ -406,7 +410,7 @@ let eng, full = null, prev = null, thumb = null, fileName = 'photo';
 let cur = make({}), strength = 100, picked = '원본', history = [], tab = 'color', sub = Object.keys(FILM)[0], showBefore = false, queued = false;
 const KEY = 'util.filter.presets';
 let mine = [];
-try { mine = JSON.parse(localStorage.getItem(KEY) || '[]').filter(p => typeof p?.name === 'string' && p.s).map(p => ({ name: p.name, s: make(p.s) })); } catch { mine = []; }
+try { mine = JSON.parse(localStorage.getItem(KEY) || '[]').filter(p => typeof p?.name === 'string' && p.s).map(p => ({ name: p.name, s: make(p.s), fav: !!p.fav })); } catch { mine = []; }
 const store = () => { try { localStorage.setItem(KEY, JSON.stringify(mine)); return true; } catch { return false; } };
 const say = t => { $('msg').textContent = t; };
 
@@ -466,14 +470,33 @@ function draw() {
   requestAnimationFrame(() => { queued = false; try { paint($('view'), prev, cur, showBefore ? 0 : strength/100); if (!showBefore) stamp($('view')); } catch (e) { say(e.message); } });
 }
 
+// 즐겨찾기: 기본 필터는 이름으로, 내 프리셋은 프리셋 자체에 표시해 둠
+const FAV = 'util.filter.favs', ALL = new Map(Object.values(BUILTIN).flat().map(p => [p[0], p]));
+let favs = [];
+try { favs = [...new Set(JSON.parse(localStorage.getItem(FAV) || '[]'))].filter(n => ALL.has(n)); } catch { favs = []; }
+const mineAt = id => id.startsWith('mine:') ? mine[+id.slice(5)] : null;
+const isFav = id => mineAt(id) ? !!mineAt(id).fav : favs.includes(id);
+function toggleFav(id) {
+  const m = mineAt(id); let ok = true;
+  if (m) { m.fav = !m.fav; ok = store(); }
+  else { favs = favs.includes(id) ? favs.filter(n => n !== id) : [...favs, id]; try { localStorage.setItem(FAV, JSON.stringify(favs)); } catch { ok = false; } }
+  if (!ok) say('브라우저 저장 공간을 쓸 수 없어, 페이지를 닫으면 즐겨찾기가 사라집니다.');
+}
 function buildPresets() {
   const root = $('presets'); root.textContent = '';
-  const own = mine.map((p, i) => [p.name, p.s, 'mine:' + i]).filter(p => tab === (p[1].bw ? 'bw' : 'color'));
-  for (const [name, p, id = name] of [...(tab === 'film' ? FILM[sub] : BUILTIN[tab]), ...own]) {
-    const b = document.createElement('button'), c = document.createElement('canvas'), t = document.createElement('span');
-    t.textContent = name; b.title = name; b.dataset.id = id; b.append(c, t); root.append(b);
+  const own = mine.map((p, i) => [p.name, p.s, 'mine:' + i]);
+  const list = tab === 'fav' ? [...favs.map(n => ALL.get(n)), ...own.filter(p => isFav(p[2]))]
+    : [...(tab === 'film' ? FILM[sub] : BUILTIN[tab]), ...own.filter(p => tab === (p[1].bw ? 'bw' : 'color'))];
+  for (const [name, p, id = name] of list) {
+    const cell = document.createElement('div'), b = document.createElement('button'), c = document.createElement('canvas'), t = document.createElement('span');
+    cell.className = 'cell'; b.className = 'pick'; t.textContent = name; b.title = name; b.dataset.id = id; b.append(c, t); cell.append(b); root.append(cell);
     paint(c, thumb, make(p), 1);
     b.onclick = () => { remember(); cur = make(p); strength = 100; picked = id; sync(); draw(); };
+    if (id === '원본') continue;
+    const st = document.createElement('button'); st.className = 'star'; cell.append(st);
+    const mark = () => { const on = isFav(id); st.textContent = on ? '★' : '☆'; st.setAttribute('aria-pressed', on); st.title = on ? '즐겨찾기에서 빼기' : '즐겨찾기에 추가'; st.setAttribute('aria-label', `${name} ${st.title}`); };
+    mark();
+    st.onclick = () => { toggleFav(id); if (tab === 'fav') buildPresets(); else mark(); };
   }
   sync();
 }
@@ -483,15 +506,16 @@ const NOTE = {
 };
 function showTab(t) { tab = t; buildPresets(); }
 for (const g of Object.keys(FILM)) { const b = document.createElement('button'); b.textContent = g; b.onclick = () => { sub = g; buildPresets(); }; $('subs').append(b); }
-for (const t of Object.keys(BUILTIN)) $('tab-' + t).onclick = () => showTab(t);
+for (const t of [...Object.keys(BUILTIN), 'fav']) $('tab-' + t).onclick = () => showTab(t);
 
 function remember() { history.push({ cur: structuredClone(cur), strength, picked }); if (history.length > 50) history.shift(); $('undo').disabled = false; }
 function sync() {
-  for (const b of document.querySelectorAll('.presets button')) b.setAttribute('aria-pressed', b.dataset.id === picked);
+  for (const b of document.querySelectorAll('.presets .pick')) b.setAttribute('aria-pressed', b.dataset.id === picked);
   for (const [k] of SLIDERS) { const v = k === 'strength' ? strength : cur[k]; $('s-' + k).value = v; $('o-' + k).textContent = k === 'exposure' ? v.toFixed(2) : Math.round(v); }
   $('subs').hidden = tab !== 'film'; for (const b of $('subs').children) b.setAttribute('aria-pressed', b.textContent === sub);
-  $('tab-note').hidden = !NOTE[tab]; $('tab-note').textContent = NOTE[tab] || '';
-  for (const t of Object.keys(BUILTIN)) $('tab-' + t).setAttribute('aria-pressed', t === tab);
+  const note = tab === 'fav' && !$('presets').children.length ? '아직 즐겨찾기가 없습니다. 다른 탭에서 필터 사진 오른쪽 위의 ☆를 누르면 여기에 모입니다.' : NOTE[tab];
+  $('tab-note').hidden = !note; $('tab-note').textContent = note || '';
+  for (const t of [...Object.keys(BUILTIN), 'fav']) $('tab-' + t).setAttribute('aria-pressed', t === tab);
   $('drop-mine').hidden = !picked.startsWith('mine:');
 }
 
