@@ -15,6 +15,9 @@ main { max-width: 960px; }
 .row button:disabled { color: #999; cursor: default; }
 .row button.main { background: #2b3a55; color: #fff; border-color: #2b3a55; }
 #before { touch-action: none; user-select: none; -webkit-user-select: none; }
+.subs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.subs button { min-height: 40px; padding: 6px 14px; font: inherit; border: 1px solid #bbc; border-radius: 20px; background: #fff; }
+.subs button[aria-pressed=true] { background: #dfe6f5; border-color: #2b3a55; font-weight: bold; }
 .presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
 .presets button { padding: 0 0 6px; border: 2px solid transparent; border-radius: 8px; background: #fff; font: inherit; font-size: .85em; overflow: hidden; position: relative; }
 .presets button[aria-pressed=true] { border-color: #2b3a55; box-shadow: 0 0 0 1px #2b3a55; font-weight: bold; }
@@ -55,6 +58,7 @@ details { margin: 12px 0; } summary { cursor: pointer; padding: 8px 0; font-weig
       <button id="save" class="main">사진 저장</button>
     </div>
     <div class="tabs" role="group" aria-label="필터 종류"><button id="tab-color">컬러</button><button id="tab-bw">흑백</button><button id="tab-fuji">후지필름</button><button id="tab-film">필름</button></div>
+    <div id="subs" class="subs" role="group" aria-label="필름 종류" hidden></div>
     <div id="presets" class="presets"></div>
     <p id="tab-note" class="note" hidden></p>
     <div id="main-slider" class="row"></div>
@@ -81,12 +85,94 @@ const $ = id => document.getElementById(id);
 // ── 설정값: 라이트룸과 같은 이름·범위 (-100~100, 노출만 EV) ──────────────
 const ZERO = { exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0, temp: 0, tint: 0,
   vibrance: 0, saturation: 0, clarity: 0, vignette: 0, grain: 0, bw: 0,
+  ir: 0, irHue: 340,                                                      // 적외선: 나뭇잎 색을 irHue 색으로
   shHue: 0, shSat: 0, hiHue: 0, hiSat: 0, balance: 0,
   hue: [0,0,0,0,0,0,0,0], sat: [0,0,0,0,0,0,0,0], lum: [0,0,0,0,0,0,0,0], // 빨강 주황 노랑 초록 청록 파랑 보라 자홍
   mix: [.2126, .7152, .0722],                                             // 흑백으로 바꿀 때 빨강·초록·파랑 비율 (컬러 렌즈 필터 효과)
   curve: null, curveR: null, curveG: null, curveB: null };              // [[입력,출력], …] 0~255
 const make = p => ({ ...structuredClone(ZERO), ...structuredClone(p) });
 const FADE = [[0,28],[64,72],[190,196],[255,246]];
+
+// 옛 필름의 알려진 특징을 참고해 직접 만든 근사값
+const FILM = {
+  '네거티브': [
+    ['Gold 200', { contrast: 8, highlights: -14, shadows: 8, temp: 16, vibrance: 6, hue: [4,0,-6,-8,0,-6,0,0], sat: [6,6,8,-12,-4,-10,0,0], shHue: 30, shSat: 6, hiHue: 45, hiSat: 20, curve: [[0,12],[128,130],[255,248]], grain: 20 }],
+    ['ColorPlus 200', { contrast: 4, highlights: -12, shadows: 10, temp: 12, saturation: -10, sat: [8,0,0,-16,-6,-14,0,0], shHue: 20, shSat: 10, hiHue: 48, hiSat: 14, curve: [[0,18],[128,130],[255,244]], grain: 26 }],
+    ['UltraMax 400', { contrast: 18, highlights: -12, temp: 8, vibrance: 12, sat: [8,2,4,-4,0,6,0,0], lum: [-4,0,0,-6,0,-8,0,0], hiHue: 45, hiSat: 10, curve: [[0,8],[128,128],[255,250]], grain: 28 }],
+    ['Portra 400', { exposure: .12, contrast: -6, highlights: -24, shadows: 16, temp: 7, tint: 2, saturation: -10, hue: [2,-2,-4,8,0,-8,0,0], sat: [-6,-4,-10,-20,-6,-12,0,0], lum: [2,8,4,0,0,0,0,0], hiHue: 38, hiSat: 12, curve: [[0,12],[128,132],[255,248]], grain: 14 }],
+    ['Ektar 100', { contrast: 22, highlights: -8, vibrance: 22, saturation: 6, sat: [14,2,0,4,4,12,0,0], lum: [-6,0,0,-8,0,-12,0,0], grain: 6 }],
+    ['Superia 400', { contrast: 14, highlights: -10, temp: -4, tint: -7, vibrance: 6, hue: [0,0,-4,12,0,-6,0,0], sat: [4,-4,0,6,6,0,0,0], shHue: 150, shSat: 9, curve: [[0,10],[128,128],[255,250]], grain: 24 }],
+    ['Pro 400H', { exposure: .2, contrast: -8, highlights: -22, shadows: 18, temp: -4, saturation: -12, hue: [2,0,0,16,0,-6,0,0], sat: [-6,-6,-14,-22,0,-12,0,0], lum: [2,6,4,6,4,4,0,0], shHue: 175, shSat: 8, curve: [[0,14],[128,132],[255,250]], grain: 14 }],
+    ['Natura 1600', { exposure: .1, contrast: 6, shadows: 16, temp: -6, tint: -5, saturation: -8, shHue: 180, shSat: 10, curve: [[0,18],[128,130],[255,248]], grain: 46 }],
+    ['Vista 200', { contrast: 16, highlights: -10, temp: 4, tint: 5, vibrance: 14, sat: [16,4,0,-4,0,6,0,4], lum: [-4,0,0,-4,0,-6,0,0], grain: 22 }],
+    ['텅스텐 800', { contrast: 10, highlights: -16, shadows: 14, temp: -30, tint: 4, vibrance: 8, shHue: 205, shSat: 20, hiHue: 15, hiSat: 12, curve: [[0,12],[128,128],[255,248]], grain: 30 }],
+    ['Gold 800', { contrast: 12, shadows: 10, temp: 18, tint: 3, saturation: -6, sat: [8,4,4,-14,-8,-16,0,0], shHue: 10, shSat: 14, hiHue: 42, hiSat: 18, curve: [[0,18],[128,128],[255,246]], grain: 40 }],
+    ['Portra 160', { exposure: .1, contrast: -12, highlights: -22, shadows: 14, temp: 4, saturation: -14, sat: [-8,-4,-10,-16,-4,-8,0,0], lum: [4,8,4,2,0,0,0,0], hiHue: 35, hiSat: 8, curve: [[0,12],[128,132],[255,250]], grain: 8 }],
+    ['Portra 800', { contrast: 6, highlights: -20, shadows: 14, temp: 10, tint: 4, saturation: -4, hue: [2,0,-4,6,0,-6,0,0], sat: [4,2,-4,-14,-4,-10,0,0], lum: [0,6,2,0,0,0,0,0], shHue: 15, shSat: 8, hiHue: 40, hiSat: 12, curve: [[0,14],[128,130],[255,248]], grain: 30 }],
+    ['Superia 200', { contrast: 10, highlights: -10, tint: -5, vibrance: 8, hue: [0,0,-2,10,0,-4,0,0], sat: [4,0,0,8,6,4,0,0], shHue: 140, shSat: 6, curve: [[0,8],[128,128],[255,250]], grain: 18 }],
+    ['Superia 800', { contrast: 16, shadows: 6, temp: -6, tint: -9, saturation: -4, hue: [0,0,-4,14,0,-8,0,0], shHue: 155, shSat: 15, hiHue: 50, hiSat: 8, curve: [[0,14],[128,126],[255,248]], grain: 40 }],
+    ['Pro 160NS', { exposure: .08, contrast: -10, highlights: -20, shadows: 12, temp: -2, tint: 3, saturation: -8, sat: [-4,-6,-8,-10,0,0,0,0], lum: [2,8,4,2,0,2,0,0], curve: [[0,10],[128,130],[255,250]], grain: 8 }],
+    ['Optima 200', { contrast: 12, highlights: -14, temp: 6, saturation: -8, sat: [16,2,-6,-18,-8,-6,0,0], lum: [-6,0,0,-8,0,-8,0,0], shHue: 220, shSat: 8, hiHue: 42, hiSat: 12, curve: [[0,10],[128,128],[255,248]], grain: 20 }],
+    ['Digibase 200', { contrast: 20, highlights: -10, temp: 12, tint: -6, saturation: -14, shHue: 60, shSat: 14, hiHue: 58, hiSat: 16, grain: 24 }],
+  ],
+  '슬라이드': [
+    ['Kodachrome 64', { contrast: 26, highlights: -14, blacks: -4, temp: 5, saturation: -4, hue: [4,0,-4,6,0,4,0,0], sat: [14,2,4,-16,0,8,-10,-12], lum: [-10,0,-4,-16,-8,-18,0,0], hiHue: 40, hiSat: 10, grain: 12 }],
+    ['E100G', { contrast: 16, highlights: -10, vibrance: 12, sat: [4,0,2,2,4,8,0,0], lum: [0,0,0,-4,0,-8,0,0], grain: 4 }],
+    ['E200', { contrast: 18, highlights: -12, shadows: 4, temp: 6, tint: 4, saturation: -6, shHue: 240, shSat: 10, hiHue: 38, hiSat: 10, grain: 14 }],
+    ['Elite Chrome', { contrast: 22, vibrance: 18, temp: -6, sat: [8,2,2,6,6,14,0,0], lum: [-4,0,0,-6,0,-12,0,0], grain: 8 }],
+    ['Precisa 100', { contrast: 22, temp: -10, saturation: 2, hue: [0,0,0,8,-4,-8,0,0], sat: [4,-4,-4,0,14,12,0,0], shHue: 210, shSat: 12, grain: 8 }],
+    ['RSX II', { contrast: 14, highlights: -14, temp: 4, saturation: -12, sat: [10,0,-6,-18,-6,-10,0,0], shHue: 30, shSat: 6, grain: 12 }],
+    ['Ultra 100', { contrast: 26, vibrance: 26, saturation: 16, sat: [20,10,6,10,6,12,8,10], lum: [-8,-2,0,-8,-4,-12,0,0], grain: 10 }],
+    ['Fortia SP', { contrast: 30, vibrance: 28, saturation: 24, tint: 5, hue: [0,0,0,4,0,8,0,0], sat: [16,4,6,16,8,16,12,16], lum: [-6,0,2,-8,-4,-14,0,0] }],
+    ['Sensia 200', { contrast: 12, highlights: -10, temp: -3, vibrance: 8, sat: [0,-4,0,4,4,6,0,0], lum: [0,4,0,0,0,-4,0,0], grain: 12 }],
+    ['Provia 100F', { contrast: 16, highlights: -8, temp: -4, vibrance: 10, sat: [0,0,0,4,4,8,0,0], lum: [0,0,0,-4,0,-8,0,0], shHue: 225, shSat: 6, grain: 4 }],
+    ['Velvia 100F', { contrast: 28, blacks: -6, vibrance: 28, saturation: 16, hue: [-2,-2,0,4,0,6,0,0], sat: [12,6,6,12,8,14,6,6], lum: [-6,0,0,-10,-4,-14,0,0], grain: 4 }],
+    ['Astia 100F', { contrast: 2, highlights: -16, shadows: 12, tint: 4, vibrance: 8, sat: [-4,-6,0,4,4,8,0,0], lum: [4,10,4,0,0,-2,0,0], grain: 4 }],
+  ],
+  '즉석': [
+    ['FP-100C', { contrast: 14, highlights: -18, temp: -4, tint: -5, saturation: -8, hue: [4,0,-6,14,0,-14,0,0], shHue: 185, shSat: 20, hiHue: 45, hiSat: 16, curve: [[0,18],[128,128],[255,242]], grain: 10 }],
+    ['Instax Mini', { exposure: .18, contrast: 18, highlights: 8, shadows: -4, temp: -5, saturation: -4, sat: [4,-4,-4,-6,4,4,0,0], shHue: 215, shSat: 14, curve: [[0,20],[128,132],[255,250]], clarity: -12, vignette: -14, grain: 8 }],
+    ['Polaroid 600', { exposure: .1, contrast: -6, temp: 12, saturation: -18, shHue: 200, shSat: 20, hiHue: 48, hiSat: 34, curve: [[0,36],[128,132],[255,240]], clarity: -16, vignette: -22, grain: 16 }],
+    ['Polaroid 669', { contrast: -4, temp: 6, tint: -10, saturation: -20, hue: [8,4,-10,20,0,-18,0,0], shHue: 165, shSat: 28, hiHue: 40, hiSat: 24, curve: [[0,30],[128,126],[255,234]], clarity: -10, vignette: -20, grain: 18 }],
+    ['Polaroid 690', { contrast: 6, temp: 8, tint: 6, saturation: -10, shHue: 285, shSat: 14, hiHue: 42, hiSat: 26, curve: [[0,28],[128,130],[255,242]], clarity: -12, vignette: -18, grain: 14 }],
+    ['오래된 폴라로이드', { exposure: .1, contrast: -26, temp: 24, tint: 8, saturation: -36, shHue: 330, shSat: 28, hiHue: 50, hiSat: 48, curve: [[0,58],[128,140],[255,228]], clarity: -18, vignette: -26, grain: 28 }],
+  ],
+  '빈티지': [
+    ['60년대', { contrast: -10, temp: 18, saturation: -34, shHue: 20, shSat: 22, hiHue: 48, hiSat: 34, curve: [[0,34],[128,130],[255,234]], grain: 38, vignette: -30 }],
+    ['70년대', { contrast: -4, temp: 24, tint: 6, saturation: -16, hue: [6,4,-8,-14,0,0,0,0], shHue: 10, shSat: 18, hiHue: 40, hiSat: 34, curve: [[0,26],[128,130],[255,240]], grain: 30, vignette: -20 }],
+    ['80년대', { contrast: 12, tint: 12, temp: 2, vibrance: 12, shHue: 260, shSat: 18, hiHue: 340, hiSat: 12, curve: [[0,18],[128,130],[255,246]], grain: 26, vignette: -12 }],
+    ['90년대', { exposure: .1, contrast: 14, temp: -6, tint: -6, saturation: -8, shHue: 165, shSat: 16, hiHue: 55, hiSat: 10, curve: [[0,16],[128,128],[255,250]], grain: 26, vignette: -10 }],
+    ['토이 카메라', { contrast: 34, saturation: 18, vibrance: 14, shHue: 200, shSat: 26, hiHue: 52, hiSat: 24, vignette: -58, grain: 26 }],
+    ['웨딩 화이트', { exposure: .35, contrast: -10, highlights: -26, shadows: 26, whites: 10, temp: 3, saturation: -12, clarity: -14, lum: [6,12,8,8,0,4,0,0], curve: [[0,16],[128,134],[255,252]] }],
+    ['Autochrome', { exposure: .3, contrast: -14, temp: 14, saturation: -22, hue: [6,0,-10,10,0,-14,0,0], sat: [6,0,-6,-10,0,-6,0,0], shHue: 210, shSat: 18, hiHue: 45, hiSat: 34, curve: [[0,30],[128,130],[255,232]], clarity: -16, vignette: -26, grain: 60 }],
+    ['Agfacolor 40s', { contrast: 4, temp: 8, saturation: -26, hue: [8,4,-6,-10,0,-18,0,0], sat: [14,2,-8,-24,-10,-16,0,0], shHue: 195, shSat: 20, hiHue: 40, hiSat: 24, curve: [[0,22],[128,126],[255,236]], vignette: -18, grain: 34 }],
+    ['Agfacolor 50s', { contrast: 12, temp: 6, tint: 4, saturation: -16, sat: [18,4,-4,-20,0,-6,0,0], shHue: 230, shSat: 14, hiHue: 38, hiSat: 18, curve: [[0,16],[128,128],[255,240]], vignette: -12, grain: 26 }],
+    ['Agfacolor 60s', { contrast: 8, temp: 14, saturation: -12, sat: [12,6,0,-18,-8,-14,0,0], shHue: 350, shSat: 14, hiHue: 44, hiSat: 22, curve: [[0,20],[128,130],[255,242]], grain: 24 }],
+    ['Agfacolor XP', { contrast: 14, temp: 4, tint: 8, vibrance: 14, sat: [14,6,0,-10,0,4,4,8], shHue: 300, shSat: 12, hiHue: 40, hiSat: 12, curve: [[0,14],[128,128],[255,246]], grain: 28 }],
+    ['Kodachrome 50s', { contrast: 20, highlights: -14, temp: 10, saturation: -8, hue: [6,0,-6,8,0,-4,0,0], sat: [20,4,4,-18,2,2,-6,-6], lum: [-12,0,-2,-14,-8,-16,0,0], shHue: 20, shSat: 8, hiHue: 42, hiSat: 20, curve: [[0,12],[128,126],[255,242]], vignette: -10, grain: 20 }],
+    ['Kodachrome 70s', { contrast: 24, highlights: -10, temp: 14, tint: 4, vibrance: 6, sat: [18,8,8,-12,0,4,0,0], lum: [-10,0,0,-12,-6,-14,0,0], hiHue: 40, hiSat: 18, curve: [[0,8],[128,126],[255,246]], grain: 16 }],
+    ['Technicolor 2', { contrast: 16, saturation: 4, temp: 6, hue: [40,-10,-70,130,0,-160,120,60], sat: [18,14,-20,-20,10,0,-20,0], lum: [0,0,0,-10,0,-6,0,0], shHue: 180, shSat: 18, hiHue: 28, hiSat: 16, grain: 22, vignette: -10 }],
+    ['Technicolor 4', { contrast: 28, highlights: -10, vibrance: 22, saturation: 12, temp: 6, sat: [26,10,12,4,6,14,0,6], lum: [-8,0,0,-12,-6,-14,0,0], hiHue: 40, hiSat: 12, grain: 12 }],
+  ],
+  '흑백': [
+    ['Tri-X 400', { bw: 1, contrast: 30, highlights: -8, blacks: -6, clarity: 18, grain: 46 }],
+    ['T-Max 100', { bw: 1, contrast: 14, highlights: -14, shadows: 10, clarity: 16, grain: 8 }],
+    ['HP5 400', { bw: 1, contrast: 4, highlights: -16, shadows: 14, curve: [[0,12],[128,128],[255,248]], grain: 36 }],
+    ['Delta 100', { bw: 1, contrast: 20, highlights: -10, clarity: 20, grain: 6 }],
+    ['Delta 400', { bw: 1, contrast: 24, highlights: -8, shadows: 6, clarity: 14, grain: 24 }],
+    ['Delta 3200', { bw: 1, contrast: 16, shadows: 14, curve: [[0,16],[128,130],[255,248]], grain: 88 }],
+    ['FP4', { bw: 1, contrast: 12, highlights: -12, shadows: 8, clarity: 8, mix: [.28,.62,.10], grain: 14 }],
+    ['Scala 200', { bw: 1, contrast: 36, highlights: -6, blacks: -8, clarity: 12, shHue: 230, shSat: 5, grain: 16 }],
+  ],
+  '적외선': [
+    ['적외선 핑크', { ir: 100, irHue: 332, contrast: 10, sat: [0,0,0,0,10,10,0,0], hue: [0,0,0,0,0,-14,0,0], grain: 14 }],
+    ['적외선 레드', { ir: 100, irHue: 352, contrast: 18, sat: [0,0,0,0,14,14,0,0], hue: [0,0,0,0,0,-20,0,0], lum: [0,0,0,0,-6,-14,0,0], grain: 14 }],
+    ['적외선 퍼플', { ir: 100, irHue: 298, contrast: 8, temp: -8, saturation: -26, shHue: 250, shSat: 16, grain: 14 }],
+    ['적외선 오렌지', { ir: 100, irHue: 16, contrast: 14, temp: 4, hue: [0,0,0,0,0,-40,0,0], shHue: 195, shSat: 16, grain: 14 }],
+    ['바랜 적외선', { ir: 85, irHue: 345, contrast: -10, saturation: -24, hiHue: 40, hiSat: 20, curve: [[0,34],[128,130],[255,238]], grain: 28, vignette: -14 }],
+    ['적외선 흑백', { bw: 1, ir: 100, irHue: 0, exposure: -.2, contrast: 10, highlights: -30, mix: [1.05,.15,-.20], clarity: -10, grain: 30 }],
+  ],
+};
 
 const BUILTIN = {
   color: [
@@ -143,29 +229,7 @@ const BUILTIN = {
     ['Monochrome + G', { bw: 1, contrast: 3, mix: [.06,.88,.06] }],
     ['Sepia', { bw: 1, contrast: 2, shHue: 34, shSat: 44, hiHue: 40, hiSat: 40 }],
   ],
-  // 옛 필름의 알려진 특징을 참고한 근사값
-  film: [
-    ['Gold 200', { contrast: 8, highlights: -14, shadows: 8, temp: 16, vibrance: 6, hue: [4,0,-6,-8,0,-6,0,0], sat: [6,6,8,-12,-4,-10,0,0], shHue: 30, shSat: 6, hiHue: 45, hiSat: 20, curve: [[0,12],[128,130],[255,248]], grain: 20 }],
-    ['ColorPlus 200', { contrast: 4, highlights: -12, shadows: 10, temp: 12, saturation: -10, sat: [8,0,0,-16,-6,-14,0,0], shHue: 20, shSat: 10, hiHue: 48, hiSat: 14, curve: [[0,18],[128,130],[255,244]], grain: 26 }],
-    ['UltraMax 400', { contrast: 18, highlights: -12, temp: 8, vibrance: 12, sat: [8,2,4,-4,0,6,0,0], lum: [-4,0,0,-6,0,-8,0,0], hiHue: 45, hiSat: 10, curve: [[0,8],[128,128],[255,250]], grain: 28 }],
-    ['Portra 400', { exposure: .12, contrast: -6, highlights: -24, shadows: 16, temp: 7, tint: 2, saturation: -10, hue: [2,-2,-4,8,0,-8,0,0], sat: [-6,-4,-10,-20,-6,-12,0,0], lum: [2,8,4,0,0,0,0,0], hiHue: 38, hiSat: 12, curve: [[0,12],[128,132],[255,248]], grain: 14 }],
-    ['Ektar 100', { contrast: 22, highlights: -8, vibrance: 22, saturation: 6, sat: [14,2,0,4,4,12,0,0], lum: [-6,0,0,-8,0,-12,0,0], grain: 6 }],
-    ['Kodachrome 64', { contrast: 26, highlights: -14, blacks: -4, temp: 5, saturation: -4, hue: [4,0,-4,6,0,4,0,0], sat: [14,2,4,-16,0,8,-10,-12], lum: [-10,0,-4,-16,-8,-18,0,0], hiHue: 40, hiSat: 10, grain: 12 }],
-    ['Superia 400', { contrast: 14, highlights: -10, temp: -4, tint: -7, vibrance: 6, hue: [0,0,-4,12,0,-6,0,0], sat: [4,-4,0,6,6,0,0,0], shHue: 150, shSat: 9, curve: [[0,10],[128,128],[255,250]], grain: 24 }],
-    ['Pro 400H', { exposure: .2, contrast: -8, highlights: -22, shadows: 18, temp: -4, saturation: -12, hue: [2,0,0,16,0,-6,0,0], sat: [-6,-6,-14,-22,0,-12,0,0], lum: [2,6,4,6,4,4,0,0], shHue: 175, shSat: 8, curve: [[0,14],[128,132],[255,250]], grain: 14 }],
-    ['Natura 1600', { exposure: .1, contrast: 6, shadows: 16, temp: -6, tint: -5, saturation: -8, shHue: 180, shSat: 10, curve: [[0,18],[128,130],[255,248]], grain: 46 }],
-    ['Vista 200', { contrast: 16, highlights: -10, temp: 4, tint: 5, vibrance: 14, sat: [16,4,0,-4,0,6,0,4], lum: [-4,0,0,-4,0,-6,0,0], grain: 22 }],
-    ['텅스텐 800', { contrast: 10, highlights: -16, shadows: 14, temp: -30, tint: 4, vibrance: 8, shHue: 205, shSat: 20, hiHue: 15, hiSat: 12, curve: [[0,12],[128,128],[255,248]], grain: 30 }],
-    ['60년대', { contrast: -10, temp: 18, saturation: -34, shHue: 20, shSat: 22, hiHue: 48, hiSat: 34, curve: [[0,34],[128,130],[255,234]], grain: 38, vignette: -30 }],
-    ['70년대', { contrast: -4, temp: 24, tint: 6, saturation: -16, hue: [6,4,-8,-14,0,0,0,0], shHue: 10, shSat: 18, hiHue: 40, hiSat: 34, curve: [[0,26],[128,130],[255,240]], grain: 30, vignette: -20 }],
-    ['80년대', { contrast: 12, tint: 12, temp: 2, vibrance: 12, shHue: 260, shSat: 18, hiHue: 340, hiSat: 12, curve: [[0,18],[128,130],[255,246]], grain: 26, vignette: -12 }],
-    ['90년대', { exposure: .1, contrast: 14, temp: -6, tint: -6, saturation: -8, shHue: 165, shSat: 16, hiHue: 55, hiSat: 10, curve: [[0,16],[128,128],[255,250]], grain: 26, vignette: -10 }],
-    ['토이 카메라', { contrast: 34, saturation: 18, vibrance: 14, shHue: 200, shSat: 26, hiHue: 52, hiSat: 24, vignette: -58, grain: 26 }],
-    ['웨딩 화이트', { exposure: .35, contrast: -10, highlights: -26, shadows: 26, whites: 10, temp: 3, saturation: -12, clarity: -14, lum: [6,12,8,8,0,4,0,0], curve: [[0,16],[128,134],[255,252]] }],
-    ['Tri-X 400', { bw: 1, contrast: 30, highlights: -8, blacks: -6, clarity: 18, grain: 46 }],
-    ['T-Max 100', { bw: 1, contrast: 14, highlights: -14, shadows: 10, clarity: 16, grain: 8 }],
-    ['HP5 400', { bw: 1, contrast: 4, highlights: -16, shadows: 14, curve: [[0,12],[128,128],[255,248]], grain: 36 }],
-  ],
+  film: Object.values(FILM).flat(),
 };
 
 const SLIDERS = [
@@ -182,7 +246,7 @@ precision highp float;
 in vec2 uv; out vec4 o;
 uniform sampler2D img, soft, lut;
 uniform vec2 size;
-uniform float strength, exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance, saturation, clarity, vignette, grain, bw, shSat, hiSat, balance;
+uniform float strength, exposure, contrast, highlights, shadows, whites, blacks, temp, tint, vibrance, saturation, clarity, vignette, grain, bw, shSat, hiSat, balance, ir, irHue;
 uniform vec3 shCol, hiCol, mixer;
 uniform float hue[8], sat[8], lum[8];
 const float C[9] = float[9](0., 30., 60., 120., 180., 240., 275., 315., 360.);
@@ -223,6 +287,8 @@ void main(){
   float w = smoothstep(0., .25, h.y);
   c = rgb(vec3(mod(h.x + dh*30.*w + 360., 360.), clamp(h.y*(1.+ds), 0., 1.), h.z));
   c *= 1. + dl*.5*w*h.y;
+  float leaf = smoothstep(50., 74., h.x)*(1.-smoothstep(150., 178., h.x))*smoothstep(.08, .3, h.y)*ir;
+  c = mix(c, rgb(vec3(irHue, min(h.y*1.05, .82), min(h.z*1.3+.04, 1.))), leaf);
   // 생동감은 이미 진한 색을 덜 건드림
   float s = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
   c = mix(vec3(Y(c)), c, max(0., (1.+saturation)*(1.+vibrance*(1.-s)*.9)));
@@ -274,9 +340,9 @@ class Engine {
     for (let i = 0; i < 256; i++) { for (let k = 0; k < 3; k++) d[i*4+k] = Math.round(ch[k][Math.round(main[i])]); d[i*4+3] = 255; }
     [p.img, p.soft, this.lut].forEach((t, i) => { g.activeTexture(g.TEXTURE0 + i); g.bindTexture(g.TEXTURE_2D, t); });
     g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, 256, 1, 0, g.RGBA, g.UNSIGNED_BYTE, d);
-    for (const k of ['contrast','highlights','shadows','whites','blacks','temp','tint','vibrance','saturation','clarity','vignette','grain','shSat','hiSat','balance']) g.uniform1f(this.u(k), s[k]/100);
+    for (const k of ['contrast','highlights','shadows','whites','blacks','temp','tint','vibrance','saturation','clarity','vignette','grain','shSat','hiSat','balance','ir']) g.uniform1f(this.u(k), s[k]/100);
     g.uniform1f(this.u('exposure'), s.exposure); g.uniform1f(this.u('bw'), s.bw); g.uniform1f(this.u('strength'), strength);
-    g.uniform2f(this.u('size'), p.w, p.h); g.uniform3fv(this.u('mixer'), s.mix);
+    g.uniform1f(this.u('irHue'), s.irHue); g.uniform2f(this.u('size'), p.w, p.h); g.uniform3fv(this.u('mixer'), s.mix);
     g.uniform3fv(this.u('shCol'), hueRGB(s.shHue)); g.uniform3fv(this.u('hiCol'), hueRGB(s.hiHue));
     for (const k of ['hue','sat','lum']) g.uniform1fv(this.u(k), s[k].map(v => v/100));
     g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
@@ -337,7 +403,7 @@ function readXmp(text, fallback) {
 
 // ── 상태 ──────────────────────────────────────────────────────────────────
 let eng, full = null, prev = null, thumb = null, fileName = 'photo';
-let cur = make({}), strength = 100, picked = '원본', history = [], tab = 'color', showBefore = false, queued = false;
+let cur = make({}), strength = 100, picked = '원본', history = [], tab = 'color', sub = Object.keys(FILM)[0], showBefore = false, queued = false;
 const KEY = 'util.filter.presets';
 let mine = [];
 try { mine = JSON.parse(localStorage.getItem(KEY) || '[]').filter(p => typeof p?.name === 'string' && p.s).map(p => ({ name: p.name, s: make(p.s) })); } catch { mine = []; }
@@ -403,7 +469,7 @@ function draw() {
 function buildPresets() {
   const root = $('presets'); root.textContent = '';
   const own = mine.map((p, i) => [p.name, p.s, 'mine:' + i]).filter(p => tab === (p[1].bw ? 'bw' : 'color'));
-  for (const [name, p, id = name] of [...BUILTIN[tab], ...own]) {
+  for (const [name, p, id = name] of [...(tab === 'film' ? FILM[sub] : BUILTIN[tab]), ...own]) {
     const b = document.createElement('button'), c = document.createElement('canvas'), t = document.createElement('span');
     t.textContent = name; b.title = name; b.dataset.id = id; b.append(c, t); root.append(b);
     paint(c, thumb, make(p), 1);
@@ -413,15 +479,17 @@ function buildPresets() {
 }
 const NOTE = {
   fuji: '후지필름 필름 시뮬레이션의 특징을 참고해 비슷하게 만든 효과입니다. 카메라 결과와 똑같지 않으며, FUJIFILM과 관련이 없습니다.',
-  film: '옛 필름의 특징을 참고해 비슷하게 만든 효과입니다. 실제 필름 결과와 똑같지 않으며, 필름 제조사와 관련이 없습니다.',
+  film: '옛 필름의 특징을 참고해 비슷하게 만든 효과입니다. 실제 필름 결과와 똑같지 않으며, 필름 제조사와 관련이 없습니다. 적외선은 사진 속 초록색을 바꾸는 방식이라 나뭇잎이 있는 사진에 어울립니다.',
 };
 function showTab(t) { tab = t; buildPresets(); }
+for (const g of Object.keys(FILM)) { const b = document.createElement('button'); b.textContent = g; b.onclick = () => { sub = g; buildPresets(); }; $('subs').append(b); }
 for (const t of Object.keys(BUILTIN)) $('tab-' + t).onclick = () => showTab(t);
 
 function remember() { history.push({ cur: structuredClone(cur), strength, picked }); if (history.length > 50) history.shift(); $('undo').disabled = false; }
 function sync() {
   for (const b of document.querySelectorAll('.presets button')) b.setAttribute('aria-pressed', b.dataset.id === picked);
   for (const [k] of SLIDERS) { const v = k === 'strength' ? strength : cur[k]; $('s-' + k).value = v; $('o-' + k).textContent = k === 'exposure' ? v.toFixed(2) : Math.round(v); }
+  $('subs').hidden = tab !== 'film'; for (const b of $('subs').children) b.setAttribute('aria-pressed', b.textContent === sub);
   $('tab-note').hidden = !NOTE[tab]; $('tab-note').textContent = NOTE[tab] || '';
   for (const t of Object.keys(BUILTIN)) $('tab-' + t).setAttribute('aria-pressed', t === tab);
   $('drop-mine').hidden = !picked.startsWith('mine:');
